@@ -22,7 +22,7 @@ Follow the steps for your platform. Replace `<path-to-project>` with the directo
 ### macOS / Linux
 1. Clone the repository:
    ```bash
-   git clone <repo-url> microservices_manager
+   git clone https://github.com/taufanAli65/microservices-manager.git microservices_manager
    cd microservices_manager
    ```
 2. Make the script executable:
