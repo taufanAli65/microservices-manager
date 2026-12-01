@@ -1,0 +1,11 @@
+{
+  "mars-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/session_start.sh",
+        "timeout": 10
+      }
+    ]
+  }
+}

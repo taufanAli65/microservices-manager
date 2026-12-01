@@ -1,0 +1,16 @@
+---
+description: MARS Microservices Workspace Context, Convention Auto-Discovery, and Local Cross-Service Knowledge Graph
+alwaysApply: true
+---
+
+# MARS Microservices Integration
+
+When working in a workspace directory that may belong to a MARS-registered microservices project:
+
+1. Run `mars agent context` (or `__MARS_BIN__ agent context` if `mars` is not in `$PATH`). If it returns non-zero, this directory is not managed by MARS — proceed normally.
+2. When MARS context is detected:
+   - Read and follow all instructions (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`), rules, and relevant `SKILL.md` files from the active project's convention folder (e.g., `apollo-convention`).
+   - Run `mars graph deps <service>` or `mars graph impact <service>` before changing HTTP routes, gRPC protos, event topics, or shared packages.
+   - Use `codegraph` for intra-service symbols and `mars graph` for cross-service relationships.
+   - Persist newly discovered runtime links via `mars graph link <src> <dst> -t <type> -d "<detail>"`.
+   - Respect configured project/repo default branches (`mars config show` / `mars -a`).

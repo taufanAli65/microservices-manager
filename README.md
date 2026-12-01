@@ -1,131 +1,111 @@
-# MARS – Microservices Automated Repo Sync
+# MARS – Microservices Automated Repo Sync (v2.0)
 
-MARS is a lightweight CLI helper for teams working with many git-based microservices. It keeps a local inventory of projects, lets you open or inspect any service quickly, and runs common git chores (fetch/pull, branch switching) across repos from one place.
+MARS is a lightweight, **Pure Bash modular** CLI for teams managing multi-repo microservices. Beyond batch Git sync and inventory navigation, MARS v2.0 adds configurable `main`/`master` branch detection, a **fully local 2-layer Cross-Service Knowledge Graph** (`codegraph` + SQLite), and **multi-agent integration** with automatic convention-folder discovery (e.g., `apollo-convention`).
 
 ## Features
-- Register a microservices project (auto-detects all git repos in a root folder)
-- Language support: English and Indonesian (`-lang en|id`)
-- Inventory view of all registered projects
-- List repo status (branch + clean/modified) across a project or a specific repo
-- Open a project or a specific repo in your file explorer
-- Batch git fetch/pull for all repos in the active project
-- Batch branch switching across repos (or a single repo)
+- **Modular Pure Bash Architecture**: Clean modules under `lib/core/`, `lib/commands/`, `lib/graph/`, `lib/agent/`, `locales/`, and `templates/agent/` (Bash 3.2+ compatible for macOS, Linux, Git Bash/WSL).
+- **100% Backward Compatible CLI**: Keeps all v1.0.0 flags (`init`, `-i`, `-l`, `-o`, `-d`, `-a`, `-s`, `-lang`, `-h`) alongside modern subcommands (`config`, `graph`, `agent`, `list`, `sync`, `switch`, `open`, `delete`, `inventory`).
+- **Smart Config & Branch Engine**:
+  - Migrates legacy `~/.mars_config` automatically to `~/.mars/config.json` (backing up `~/.mars_config.bak`).
+  - Auto-detects each repository's default branch (`origin/HEAD` → `main` → `master` → current branch) during `mars init`.
+  - Switch between `auto` (per-repo detected branch), fixed project-wide `main`/`master` (`mars config branch master`), or per-repo overrides (`mars config repo-branch <repo> <branch>`).
+- **Fully Local 2-Layer Knowledge Graph**:
+  - **Layer 1 (Intra-Service)**: Orchestrates local `codegraph` CLI per repo (`.codegraph/`), gracefully degrading if `codegraph` is absent.
+  - **Layer 2 (Cross-Service)**: Local SQLite database (`~/.mars/graphs/<project>.db`) with pluggable polyglot code-level scanners (**zero infra files required**): HTTP/REST routes & calls, gRPC/Protobuf, Event/Topic pub-sub, Shared Packages/SDKs, plus persistent manual/agent overrides (`~/.mars/graphs/<project>.overrides.json`).
+  - Transitive blast-radius analysis (`mars graph impact`), dependency inspection (`mars graph deps`), search (`mars graph query`), and `mermaid` / `json` / `dot` export.
+- **Multi-Agent Integration & Convention Auto-Discovery**:
+  - Auto-detects project convention folders (e.g., `apollo-convention`) containing `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `rules/*.md`, `skills/*/SKILL.md`, `.agents/`, or markdown docs.
+  - Installs globally (`mars agent install`) into **Antigravity** (Native Global Plugin with `SessionStart` auto-injection hook, rule, and skill), **Claude Code**, **Cursor**, **Gemini CLI**, and **Codex CLI** — without polluting any service repository's Git tree.
+- **Bilingual CLI**: English and Indonesian (`mars -lang en|id` or `mars config lang en|id`).
 
 ## Prerequisites
-- macOS, Linux, or Windows
-- `git` available in your shell
-- Bash (macOS/Linux ship with it; on Windows use Git Bash or WSL)
+- macOS, Linux, or Windows (Git Bash / WSL)
+- `git`
+- `jq` (for JSON config & hook payloads)
+- `sqlite3` (for `mars graph`)
+- `codegraph` *(optional, recommended for Layer 1 intra-service symbol indexing)*
 
-## Installation & Initialization
-Follow the steps for your platform. Replace `<path-to-project>` with the directory where you cloned this repo.
-
-### macOS / Linux
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/taufanAli65/microservices-manager.git microservices_manager
-   cd microservices_manager
-   ```
-2. Make the script executable:
-   ```bash
-   chmod +x manager.sh
-   ```
-3. (Optional) Add to PATH for convenience:
-   ```bash
-   # example: symlink to /usr/local/bin
-   ln -s "$(pwd)/manager.sh" /usr/local/bin/mars
-   ```
-4. Run the tool:
-   ```bash
-   ./manager.sh -h
-   # or, if symlinked
-   mars -h
-   ```
-
-### Windows
-- Use Git Bash or WSL for best compatibility.
-- Clone the repo, then run the script via:
-  ```bash
-  bash manager.sh -h
-  ```
-- To make it easier to call, add an alias/function in your shell profile (e.g., `.bashrc` / `.bash_profile` / `.bash_aliases`).
-
-## How MARS Stores Data
-Configuration is stored at `~/.mars_config` with entries like:
-```
-LANG=en
-PROJECT|MyProject|/absolute/path/to/root|repoA repoB repoC
-```
-
-## Usage
-All commands are executed from Bash. Examples assume the script is available as `mars` (symlink/alias) but `./manager.sh` works the same.
-
-### Register a microservices project
-From the project root containing multiple git repos:
+## Installation
 ```bash
+git clone https://github.com/taufanAli65/microservices-manager.git microservices-manager
+cd microservices-manager
+chmod +x manager.sh
+
+# Optional: symlink to PATH (symlink resolution is built-in)
+ln -s "$(pwd)/manager.sh" /usr/local/bin/mars
+```
+
+## Quick Start
+
+### 1. Register a Microservices Root (`mars init`)
+```bash
+cd /path/to/your-microservices-root
 mars init
 ```
-The tool scans subfolders containing `.git`, saves them to `~/.mars_config`, and prompts for a project name (defaults to the current folder name).
-
-### List inventory
+MARS auto-detects every Git repo, each repo's default branch (`main`/`master`), and any convention folder (e.g., `apollo-convention`). Non-interactive flags are also supported:
 ```bash
-mars -i
-```
-Shows all registered projects and their root paths.
-
-### List repo status (git status summary)
-```bash
-mars -l            # auto-detect project from current path
-mars -l -i Apollo  # check a specific project from anywhere
-mars -l -i Apollo -r apollo-kit  # only a specific repo
-```
-Outputs current branch and whether the repo is clean or modified.
-
-### Open project or repo folder
-```bash
-mars -o Apollo            # open project root in Finder/Explorer
-mars -o Apollo -r api-gateway  # open a specific repo
+mars init -y --name apollo --branch auto --convention apollo-convention
 ```
 
-### Update all repos (fetch + pull `origin main`)
+### 2. Configure Branch Strategy & Sync
 ```bash
-mars -a
-```
-Run inside a registered project (auto-detected) to fetch & pull all repos. Use `-r <repo>` with `-a` if you extend the script similarly to other commands.
+mars config show                     # View project config & effective branches
+mars config branch master            # Pull/switch ALL repos using 'master'
+mars config branch main              # Pull/switch ALL repos using 'main'
+mars config branch auto              # Use each repo's own auto-detected branch
+mars config repo-branch pay-svc dev  # Override a single repo's branch
 
-### Switch branches across repos
-```bash
-mars -s -b dev        # switch all repos to branch 'dev'
-mars -s -b main -r ui # switch only the 'ui' repo
-```
-
-### Delete a project from config
-```bash
-mars -d Apollo
-```
-Removes the project entry from `~/.mars_config` (does not delete files).
-
-### Change language
-```bash
-mars -lang en
-mars -lang id
+mars -l                              # Git status + resolved sync branch per repo
+mars -a                              # Fetch & pull all repos using resolved branches
+mars sync -r payment-service         # Sync a single repo
+mars -s -b develop                   # Switch all repos to 'develop'
 ```
 
-### Help
+### 3. Build & Query Local Cross-Service Knowledge Graph
 ```bash
-mars -h
+mars graph init                      # Index CodeGraph per service + cross-service SQLite DB
+mars graph init --no-codegraph       # Cross-service SQLite DB only
+mars graph sync                      # Refresh indexes
+mars graph status                    # Show service/endpoint/edge stats
+mars graph deps payment-service      # Show upstream callers & downstream dependencies
+mars graph impact payment-service --depth 3   # Transitive blast radius across services
+mars graph query payment.completed   # Search routes, RPCs, topics, packages, and edges
+mars graph explore "charge" -r payment-service # Layer 1 CodeGraph + Layer 2 cross-service
+mars graph link svc-a svc-b -t manual -d "webhook"  # Persist manual/agent edge
+mars graph unlink svc-a svc-b -d "webhook"          # Remove/suppress edge
+mars graph export --format mermaid   # Export diagram (mermaid | json | dot)
 ```
-Shows the command summary and examples.
 
-## Tips & Conventions
-- Keep repo names unique within a project to avoid ambiguity.
-- Run `mars -l` regularly to ensure working directories are clean before batch operations.
-- The `-a` command pulls from `origin main`; adjust as needed if your default branch differs.
+### 4. Multi-Agent Integration (Antigravity, Claude Code, Cursor, Gemini CLI, Codex)
+```bash
+mars agent install --antigravity     # Install Native Antigravity Plugin (~/.gemini/config/plugins/mars/)
+mars agent install --all             # Install into all 5 supported agents
+mars agent status                    # Check installation status
+mars agent context                   # Preview context injected for current directory
+mars agent uninstall --all           # Cleanly uninstall (preserves your existing rules)
+```
+When an agent opens **any** service repository inside a MARS-registered project root, Antigravity's `SessionStart` hook (and the global rules for Claude/Cursor/Gemini/Codex) automatically detects the MARS project, surfaces all rules/skills/docs from your convention folder (e.g., `apollo-convention`), and supplies the active service's cross-service graph context.
 
-## Contributing
-1. Fork the repository and create a feature branch: `git checkout -b feature/my-change`
-2. Make changes and add tests/docs where helpful.
-3. Ensure the script remains POSIX-friendly for macOS/Linux and works in Git Bash/WSL on Windows.
-4. Commit with clear messages and open a pull request describing the change and testing done.
+## Directory Structure
+```text
+microservices-manager/
+├── manager.sh               # Symlink-safe CLI entrypoint & command router
+├── AGENTS.md                # Development rules for MARS contributors/agents
+├── locales/                 # en.sh, id.sh
+├── lib/
+│   ├── core/                # constants, utils, i18n, git, config, context
+│   ├── commands/            # init, inventory, list, open, delete, batch, config_cmd, help
+│   ├── graph/               # schema.sql, db, codegraph, query, graph_cmd, scanners/*
+│   └── agent/               # convention, context_gen, installer, agent_cmd
+├── templates/agent/         # Antigravity plugin + Claude/Cursor/Gemini/Codex templates
+└── tests/                   # Isolated automated Bash test suite
+```
+
+## Verification & Testing
+Run syntax validation and all isolated functional tests (never touches your real `HOME` or `~/.mars`):
+```bash
+bash tests/run_all.sh
+```
 
 ## License
 This project is licensed under the MIT License. See [`LICENSE`](LICENSE) for details.

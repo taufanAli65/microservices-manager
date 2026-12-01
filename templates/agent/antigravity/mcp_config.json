@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mars": {
+      "command": "__PLUGIN_DIR__/mcp_server.sh",
+      "args": []
+    }
+  }
+}
