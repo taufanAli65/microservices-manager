@@ -125,12 +125,16 @@ assert_contains "$injected_msg" "POST /api/v1/tokens/verify" "SessionStart hook 
 hook_out=$(printf '{"conversationId":"test-2","cwd":"%s","workspacePaths":["%s"]}' "$TEST_TMP_BASE" "$TEST_TMP_BASE" | "$HOOK_SCRIPT")
 assert_eq "{}" "$(printf '%s' "$hook_out" | jq -c '.')" "SessionStart hook outputs {} outside MARS workspaces"
 
-# 4c. Pure Bash MCP Server JSON-RPC 2.0 contract verification
+# 4c. Pure Bash MCP Server JSON-RPC 2.0 contract & strict workspace isolation verification
 MCP_SCRIPT="$HOME/.gemini/config/plugins/mars/mcp_server.sh"
-mcp_out=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mars_graph_deps","arguments":{"service":"wallet-service","dir":"%s"}}}\n' "$WS/wallet-service" | "$MCP_SCRIPT")
+mcp_out=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://%s"}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mars_graph_deps","arguments":{"service":"wallet-service","dir":"%s"}}}\n' "$WS/wallet-service" "$WS/wallet-service" | "$MCP_SCRIPT")
 assert_contains "$mcp_out" '"serverInfo":{"name":"mars"' "MCP initialize returns serverInfo"
 assert_contains "$mcp_out" '"name":"mars_graph_impact"' "MCP tools/list exposes mars_graph_impact"
 assert_contains "$mcp_out" 'POST /api/v1/tokens/verify' "MCP tools/call mars_graph_deps returns graph edge"
+
+# 4d. MCP Server blocks queries from a non-MARS workspace (even if pointing dir at a MARS repo)
+mcp_blocked=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://%s"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mars_graph_deps","arguments":{"service":"wallet-service","dir":"%s"}}}\n' "$TEST_TMP_BASE" "$WS/wallet-service" | "$MCP_SCRIPT")
+assert_contains "$mcp_blocked" 'Access denied' "MCP blocks cross-project access from non-MARS workspace"
 
 # ---------------------------------------------------------
 # 5. Status & Uninstall preserve existing user rules
