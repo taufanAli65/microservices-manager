@@ -12,8 +12,15 @@ agent_generate_context_json() {
         conv_abs="$ACTIVE_ROOT_DIR/$ACTIVE_CONVENTION_DIR"
     fi
 
+    local repo_lang="unknown"
+    if [ -n "$ACTIVE_CURRENT_REPO" ] && [ -d "$ACTIVE_ROOT_DIR/$ACTIVE_CURRENT_REPO" ]; then
+        if type detect_service_language >/dev/null 2>&1; then
+            repo_lang=$(detect_service_language "$ACTIVE_ROOT_DIR/$ACTIVE_CURRENT_REPO")
+        fi
+    fi
+
     local conv_json
-    conv_json=$(discover_convention_assets_json "$conv_abs")
+    conv_json=$(discover_convention_assets_json "$conv_abs" "$repo_lang")
 
     local repos_json="[]"
     local r
@@ -95,7 +102,7 @@ agent_generate_context_prompt() {
         echo ""
         echo "### Project Conventions & Skills (${conv_dir})"
         echo "Convention Root: ${conv_path}"
-        echo "IMPORTANT: Before designing or editing code in this service, read and follow the applicable instructions, rules, and skills from this convention folder:"
+        echo "Note: For read-only questions, skip reading convention files. When designing or editing code, read only the relevant instruction/skill files below:"
 
         local cname cpath
         while IFS=$'\t' read -r cname cpath; do

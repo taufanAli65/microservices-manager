@@ -9,6 +9,8 @@ description: >-
 
 # MARS Microservices Workflow
 
+> **Speed Tip**: For read-only questions, answer directly from `[MARS_CONTEXT]` (already injected at `SessionStart`) or call `mars_graph_deps`/`mars_graph_impact` once — skip reading convention files unless designing or editing code, and limit `codegraph_explore` to at most 1 focused query.
+
 ## 1. Load Project & Convention Context
 Run `mars agent context` to inspect:
 - Active MARS project root, sibling repositories, and default branch strategy

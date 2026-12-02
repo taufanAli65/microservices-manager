@@ -48,8 +48,45 @@ _parse_skill_frontmatter() {
 #   "skills": [{"name": "...", "description": "...", "path": "..."}],
 #   "docs": [...]
 # }
+_is_relevant_convention_doc() {
+    local dfile="$1"
+    local repo_lang="${2:-unknown}"
+    local bname
+    bname=$(basename "$dfile")
+    local lower_bname
+    lower_bname=$(to_lower "$bname")
+
+    # Skip repo meta/boilerplate files
+    case "$lower_bname" in
+        code_of_conduct.md|contributing.md|security.md|support.md|license.md|changelog.md|todo.md)
+            return 1
+            ;;
+    esac
+
+    # Filter out obvious cross-stack docs when active service language is known
+    case "$repo_lang" in
+        java/kotlin|go|python|php|rust)
+            case "$lower_bname" in
+                ts-*|typescript-*|angular-*|react-*|nextjs-*|android-*|swift-*|ios-*)
+                    return 1
+                    ;;
+            esac
+            ;;
+        typescript|javascript)
+            case "$lower_bname" in
+                java-*|spring-*|android-*|swift-*|ios-*|golang-*)
+                    return 1
+                    ;;
+            esac
+            ;;
+    esac
+
+    return 0
+}
+
 discover_convention_assets_json() {
     local conv_path="$1"
+    local repo_lang="${2:-unknown}"
 
     if [ -z "$conv_path" ] || [ ! -d "$conv_path" ]; then
         jq -n --arg p "$conv_path" '{path: $p, exists: false, instructions: [], rules: [], skills: [], docs: []}'
@@ -107,17 +144,23 @@ discover_convention_assets_json() {
         fi
     done
 
-    # 4. General convention markdown docs (up to depth 3, skipping git/node_modules and already-seen files)
-    local dfile
+    # 4. General convention markdown docs (up to depth 3, skipping archive/boilerplate/mismatched stack docs)
+    local dfile doc_count=0
     while IFS= read -r dfile; do
         [ -f "$dfile" ] || continue
         if ! grep -Fxq "$dfile" "$seen_file" 2>/dev/null; then
-            echo "$dfile" >> "$docs_file"
-            echo "$dfile" >> "$seen_file"
+            if _is_relevant_convention_doc "$dfile" "$repo_lang"; then
+                echo "$dfile" >> "$docs_file"
+                echo "$dfile" >> "$seen_file"
+                doc_count=$((doc_count + 1))
+                [ "$doc_count" -ge 12 ] && break
+            fi
         fi
     done < <(find "$norm_conv" -maxdepth 3 \
-        \( -name ".git" -o -name "node_modules" -o -name "vendor" -o -name ".codegraph" \) -prune \
-        -o -type f -name "*.md" -print 2>/dev/null | sort | head -n 40)
+        \( -name ".git" -o -name "node_modules" -o -name "vendor" -o -name ".codegraph" \
+           -o -name ".sisyphus" -o -name "archive" -o -name "archives" -o -name "notepads" \
+           -o -name "workflows" \) -prune \
+        -o -type f -name "*.md" -print 2>/dev/null | sort)
 
     local ep_json rules_json skills_json docs_json
     ep_json=$(jq -R -s --arg root "$norm_conv/" 'split("\n") | map(select(length > 0) | {name: (sub("^" + $root; "")), path: .})' "$entrypoints_file")

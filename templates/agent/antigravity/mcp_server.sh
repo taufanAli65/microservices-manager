@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # MARS Pure Bash Stdio MCP Server (JSON-RPC 2.0 over stdin/stdout)
-# Enforces strict workspace isolation: a MARS project can ONLY be queried from
-# directories belonging to that registered MARS project.
+# Enforces strict workspace isolation and uses an in-process SQLite fast-path
+# for mars_graph_deps, mars_graph_impact, and mars_graph_query.
 
 set -u
 
@@ -11,6 +11,43 @@ if [ ! -x "$MARS_BIN" ] && command -v mars >/dev/null 2>&1; then
 fi
 
 export NO_COLOR=1
+
+# Resolve MARS_ROOT and load minimal modules once at startup for fast-path queries
+_resolve_mars_root() {
+    local src="$MARS_BIN"
+    while [ -L "$src" ]; do
+        local dir
+        dir="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+        src="$(readlink "$src")"
+        case "$src" in
+            /*) ;;
+            *) src="$dir/$src" ;;
+        esac
+    done
+    cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd
+}
+
+MARS_ROOT="$(_resolve_mars_root)"
+export MARS_ROOT
+
+FAST_PATH_READY=0
+if [ -f "$MARS_ROOT/lib/core/constants.sh" ] && [ -f "$MARS_ROOT/lib/graph/query.sh" ]; then
+    # shellcheck source=/dev/null
+    source "$MARS_ROOT/lib/core/constants.sh"
+    # shellcheck source=/dev/null
+    source "$MARS_ROOT/lib/core/utils.sh"
+    # shellcheck source=/dev/null
+    source "$MARS_ROOT/lib/core/git.sh"
+    # shellcheck source=/dev/null
+    source "$MARS_ROOT/lib/core/config.sh"
+    # shellcheck source=/dev/null
+    source "$MARS_ROOT/lib/core/context.sh"
+    # shellcheck source=/dev/null
+    source "$MARS_ROOT/lib/graph/db.sh"
+    # shellcheck source=/dev/null
+    source "$MARS_ROOT/lib/graph/query.sh"
+    FAST_PATH_READY=1
+fi
 
 # Workspace roots captured during MCP initialize (one path per line)
 MCP_WORKSPACE_ROOTS=""
@@ -33,7 +70,6 @@ _jsonrpc_error() {
 _uri_to_path() {
     local uri="$1"
     uri="${uri#file://}"
-    # Decode %20 spaces if present
     printf '%s\n' "$uri" | sed 's/%20/ /g'
 }
 
@@ -65,6 +101,20 @@ _capture_workspace_roots() {
     MCP_WORKSPACE_ROOTS="$roots"
 }
 
+_detect_project_for_dir() {
+    local d="$1"
+    if [ "$FAST_PATH_READY" -eq 1 ]; then
+        if detect_context "$d"; then
+            echo "$ACTIVE_PROJECT_NAME"
+            return 0
+        fi
+        return 1
+    fi
+    local det
+    det=$("$MARS_BIN" agent detect --dir "$d" 2>/dev/null || true)
+    printf '%s\n' "$det" | awk -F= '/^PROJECT=/{print $2; exit}'
+}
+
 # Verify dir belongs to a MARS project AND (if MCP initialize provided workspace roots)
 # belongs to the same MARS project as the active MCP workspace.
 _validate_workspace_isolation() {
@@ -75,20 +125,18 @@ _validate_workspace_isolation() {
         return 1
     fi
 
-    local target_detect target_proj
-    target_detect=$("$MARS_BIN" agent detect --dir "$target_dir" 2>/dev/null || true)
-    target_proj=$(printf '%s\n' "$target_detect" | awk -F= '/^PROJECT=/{print $2; exit}')
+    local target_proj
+    target_proj=$(_detect_project_for_dir "$target_dir" || true)
     if [ -z "$target_proj" ]; then
         echo "Access denied: '${target_dir}' is not inside any MARS-registered project."
         return 1
     fi
 
     if [ -n "$MCP_WORKSPACE_ROOTS" ]; then
-        local ws_allowed=0 ws_root ws_detect ws_proj
+        local ws_allowed=0 ws_root ws_proj
         while IFS= read -r ws_root; do
             [ -n "$ws_root" ] || continue
-            ws_detect=$("$MARS_BIN" agent detect --dir "$ws_root" 2>/dev/null || true)
-            ws_proj=$(printf '%s\n' "$ws_detect" | awk -F= '/^PROJECT=/{print $2; exit}')
+            ws_proj=$(_detect_project_for_dir "$ws_root" || true)
             if [ -n "$ws_proj" ] && [ "$ws_proj" = "$target_proj" ]; then
                 ws_allowed=1
                 break
@@ -101,6 +149,8 @@ _validate_workspace_isolation() {
         fi
     fi
 
+    # Keep target_proj in global for fast-path callers
+    MCP_VALIDATED_PROJECT="$target_proj"
     return 0
 }
 
@@ -190,6 +240,7 @@ _handle_tool_call() {
     local work_dir out_text="" exit_code=0
     work_dir=$(printf '%s' "$args_json" | jq -r '.dir // empty')
 
+    MCP_VALIDATED_PROJECT=""
     local isolation_err=""
     if ! isolation_err=$(_validate_workspace_isolation "$work_dir"); then
         local err_res
@@ -198,27 +249,47 @@ _handle_tool_call() {
         return 0
     fi
 
-    local cmd_args=()
+    # Re-run detect_context in current shell to populate MCP_VALIDATED_PROJECT cleanly
+    if [ "$FAST_PATH_READY" -eq 1 ] && [ -z "$MCP_VALIDATED_PROJECT" ]; then
+        detect_context "$work_dir" >/dev/null 2>&1 && MCP_VALIDATED_PROJECT="$ACTIVE_PROJECT_NAME"
+    fi
+
     case "$tool_name" in
         mars_graph_deps)
-            local svc as_json
+            local svc as_json json_flag=0
             svc=$(printf '%s' "$args_json" | jq -r '.service // empty')
             as_json=$(printf '%s' "$args_json" | jq -r '.json // false')
-            cmd_args=("graph" "deps" "$svc")
-            [ "$as_json" = "true" ] && cmd_args+=("--json")
+            [ "$as_json" = "true" ] && json_flag=1
+            if [ "$FAST_PATH_READY" -eq 1 ] && [ -n "$MCP_VALIDATED_PROJECT" ]; then
+                out_text=$(graph_show_deps "$MCP_VALIDATED_PROJECT" "$svc" "$json_flag" 2>&1) || exit_code=$?
+            else
+                local cmd_args=("graph" "deps" "$svc")
+                [ "$json_flag" -eq 1 ] && cmd_args+=("--json")
+                out_text=$(cd "$work_dir" && "$MARS_BIN" "${cmd_args[@]}" 2>&1) || exit_code=$?
+            fi
             ;;
         mars_graph_impact)
-            local svc depth as_json
+            local svc depth as_json json_flag=0
             svc=$(printf '%s' "$args_json" | jq -r '.service // empty')
             depth=$(printf '%s' "$args_json" | jq -r '.depth // 3')
             as_json=$(printf '%s' "$args_json" | jq -r '.json // false')
-            cmd_args=("graph" "impact" "$svc" "--depth" "$depth")
-            [ "$as_json" = "true" ] && cmd_args+=("--json")
+            [ "$as_json" = "true" ] && json_flag=1
+            if [ "$FAST_PATH_READY" -eq 1 ] && [ -n "$MCP_VALIDATED_PROJECT" ]; then
+                out_text=$(graph_show_impact "$MCP_VALIDATED_PROJECT" "$svc" "$depth" "$json_flag" 2>&1) || exit_code=$?
+            else
+                local cmd_args=("graph" "impact" "$svc" "--depth" "$depth")
+                [ "$json_flag" -eq 1 ] && cmd_args+=("--json")
+                out_text=$(cd "$work_dir" && "$MARS_BIN" "${cmd_args[@]}" 2>&1) || exit_code=$?
+            fi
             ;;
         mars_graph_query)
             local kw
             kw=$(printf '%s' "$args_json" | jq -r '.keyword // empty')
-            cmd_args=("graph" "query" "$kw")
+            if [ "$FAST_PATH_READY" -eq 1 ] && [ -n "$MCP_VALIDATED_PROJECT" ]; then
+                out_text=$(graph_search_query "$MCP_VALIDATED_PROJECT" "$kw" 2>&1) || exit_code=$?
+            else
+                out_text=$(cd "$work_dir" && "$MARS_BIN" graph query "$kw" 2>&1) || exit_code=$?
+            fi
             ;;
         mars_graph_link)
             local src dst rtype det
@@ -226,20 +297,18 @@ _handle_tool_call() {
             dst=$(printf '%s' "$args_json" | jq -r '.target // empty')
             rtype=$(printf '%s' "$args_json" | jq -r '.type // "manual"')
             det=$(printf '%s' "$args_json" | jq -r '.detail // "manual-link"')
-            cmd_args=("graph" "link" "$src" "$dst" "-t" "$rtype" "-d" "$det")
+            out_text=$(cd "$work_dir" && "$MARS_BIN" graph link "$src" "$dst" "-t" "$rtype" "-d" "$det" 2>&1) || exit_code=$?
             ;;
         mars_agent_context)
             local fmt
             fmt=$(printf '%s' "$args_json" | jq -r '.format // "prompt"')
-            cmd_args=("agent" "context" "--dir" "$work_dir" "--format" "$fmt")
+            out_text=$(cd "$work_dir" && "$MARS_BIN" agent context "--dir" "$work_dir" "--format" "$fmt" 2>&1) || exit_code=$?
             ;;
         *)
             _jsonrpc_error "$id_json" -32601 "Unknown tool: $tool_name"
             return 0
             ;;
     esac
-
-    out_text=$(cd "$work_dir" && "$MARS_BIN" "${cmd_args[@]}" 2>&1) || exit_code=$?
 
     local is_err="false"
     [ "$exit_code" -ne 0 ] && is_err="true"

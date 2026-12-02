@@ -42,10 +42,18 @@ description: >-
 Use /api/v1 prefix.
 EOF
 
+# Make wallet-service a Java repo and add noise/archive/cross-stack files in apollo-convention
+echo '<project><artifactId>wallet-service</artifactId></project>' > "$WS/wallet-service/pom.xml"
+
 cat > "$WS/apollo-convention/docs/error-codes.md" <<'EOF'
 # Error Codes
 AP-4001: Insufficient balance.
 EOF
+
+echo "# Code of Conduct" > "$WS/apollo-convention/CODE_OF_CONDUCT.md"
+echo "# TS Naming" > "$WS/apollo-convention/docs/ts-naming.instructions.md"
+mkdir -p "$WS/apollo-convention/.sisyphus/archive"
+echo "# Old Todo" > "$WS/apollo-convention/.sisyphus/archive/TODO.md"
 
 # Register project & add one graph link
 (cd "$WS" && "$MARS_BIN" init -y --name apollo >/dev/null 2>&1)
@@ -74,6 +82,9 @@ assert_eq "apollo-api-design" "$(printf '%s' "$ctx_json" | jq -r '.convention.sk
 assert_contains "$(printf '%s' "$ctx_json" | jq -r '.convention.skills[0].description')" "Standard REST API contract" "convention skill folded YAML description parsed"
 assert_contains "$(printf '%s' "$ctx_json" | jq -r '.convention.rules[0]')" "java-style.md" "convention rules/*.md discovered"
 assert_contains "$(printf '%s' "$ctx_json" | jq -r '.convention.docs[]')" "docs/error-codes.md" "convention docs/*.md discovered"
+assert_not_contains "$(printf '%s' "$ctx_json" | jq -r '.convention.docs[]')" "CODE_OF_CONDUCT.md" "boilerplate CODE_OF_CONDUCT.md filtered out"
+assert_not_contains "$(printf '%s' "$ctx_json" | jq -r '.convention.docs[]')" "ts-naming.instructions.md" "cross-stack ts-* doc filtered out for Java repo"
+assert_not_contains "$(printf '%s' "$ctx_json" | jq -r '.convention.docs[]')" ".sisyphus" "archive .sisyphus/ directory filtered out"
 
 ctx_prompt=$("$MARS_BIN" agent context --dir "$WS/wallet-service" --format prompt 2>&1)
 assert_contains "$ctx_prompt" "[MARS_CONTEXT]" "prompt context starts with marker"
