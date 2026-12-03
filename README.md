@@ -86,6 +86,11 @@ mars agent uninstall --all           # Cleanly uninstall (preserves your existin
 ```
 When an agent opens **any** service repository inside a MARS-registered project root, Antigravity's `SessionStart` hook (and the global rules for Claude/Cursor/Gemini/Codex) automatically detects the MARS project, surfaces all rules/skills/docs from your convention folder (e.g., `apollo-convention`), and supplies the active service's cross-service graph context.
 
+#### Built-in `/solutioning` & `/make-cards` Skills
+`mars agent install` also installs `/solutioning` and `/make-cards` into **Antigravity**, **Claude Code**, and **Gemini CLI**:
+- **`/solutioning`**: Inside any MARS-registered workspace, automatically explores `[MARS_CONTEXT]`, cross-service dependencies/blast radius (`mars graph`), project conventions, and the active codebase, runs an interactive one-question-at-a-time `/grill-me` interview, and generates a standardized 8-section **Solutioning Document** (*Metadata Header, Executive Summary, Problem Statement, Solution Architecture, Implementation Phases, Migration Strategy, Success Criteria, Risk Assessment*) saved centrally at `<Project Root>/.mars/solutioning/<YYYY-MM-DD>-<slug>.md` (plus an Antigravity Artifact).
+- **`/make-cards`**: Breaks down a Solutioning Document into Jira cards (*User Story Title, 10–20 word Description, technical Definition of Done, non-technical Acceptance Criteria, and Story Point 1/2/3/5*). Requires an existing solutioning artifact in chat, a combined `/solutioning /make-cards` invocation, or an attached solutioning document file (strictly rejected otherwise).
+
 ## Directory Structure
 ```text
 microservices-manager/

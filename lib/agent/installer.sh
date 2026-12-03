@@ -68,6 +68,18 @@ _remove_marker_block() {
 
 # --- Target Installers ---
 
+_install_bundled_skill() {
+    local skill_name="$1"
+    local target_dir="$2"
+    local src_dir="$MARS_ROOT/templates/agent/skills/$skill_name"
+    mkdir -p "$target_dir"
+    _render_agent_template "$src_dir/SKILL.md" > "$target_dir/SKILL.md"
+    if [ -d "$src_dir/references" ]; then
+        mkdir -p "$target_dir/references"
+        cp -R "$src_dir/references/." "$target_dir/references/"
+    fi
+}
+
 _install_antigravity() {
     local plugin_dir="$HOME/.gemini/config/plugins/mars"
     mkdir -p "$plugin_dir/hooks" "$plugin_dir/rules" "$plugin_dir/skills/mars"
@@ -81,6 +93,8 @@ _install_antigravity() {
     chmod +x "$plugin_dir/hooks/session_start.sh"
     _render_agent_template "$MARS_ROOT/templates/agent/antigravity/AGENTS.md" > "$plugin_dir/rules/AGENTS.md"
     _render_agent_template "$MARS_ROOT/templates/agent/antigravity/SKILL.md" > "$plugin_dir/skills/mars/SKILL.md"
+    _install_bundled_skill "solutioning" "$plugin_dir/skills/solutioning"
+    _install_bundled_skill "make-cards" "$plugin_dir/skills/make-cards"
 
     log_ok "Installed Antigravity global plugin -> $plugin_dir"
 }
@@ -99,12 +113,14 @@ _install_claude() {
     _upsert_marker_block "$HOME/.claude/CLAUDE.md" "$MARS_ROOT/templates/agent/claude_block.md"
     mkdir -p "$HOME/.claude/skills/mars"
     _render_agent_template "$MARS_ROOT/templates/agent/antigravity/SKILL.md" > "$HOME/.claude/skills/mars/SKILL.md"
-    log_ok "Installed Claude Code integration -> $HOME/.claude/CLAUDE.md & skills/mars/SKILL.md"
+    _install_bundled_skill "solutioning" "$HOME/.claude/skills/solutioning"
+    _install_bundled_skill "make-cards" "$HOME/.claude/skills/make-cards"
+    log_ok "Installed Claude Code integration -> $HOME/.claude/CLAUDE.md & skills/{mars,solutioning,make-cards}/SKILL.md"
 }
 
 _uninstall_claude() {
     _remove_marker_block "$HOME/.claude/CLAUDE.md"
-    rm -rf "$HOME/.claude/skills/mars"
+    rm -rf "$HOME/.claude/skills/mars" "$HOME/.claude/skills/solutioning" "$HOME/.claude/skills/make-cards"
     log_ok "Removed Claude Code integration."
 }
 
@@ -123,12 +139,14 @@ _install_gemini() {
     _upsert_marker_block "$HOME/.gemini/GEMINI.md" "$MARS_ROOT/templates/agent/gemini_block.md"
     mkdir -p "$HOME/.gemini/skills/mars"
     _render_agent_template "$MARS_ROOT/templates/agent/antigravity/SKILL.md" > "$HOME/.gemini/skills/mars/SKILL.md"
-    log_ok "Installed Gemini CLI integration -> $HOME/.gemini/GEMINI.md & skills/mars/SKILL.md"
+    _install_bundled_skill "solutioning" "$HOME/.gemini/skills/solutioning"
+    _install_bundled_skill "make-cards" "$HOME/.gemini/skills/make-cards"
+    log_ok "Installed Gemini CLI integration -> $HOME/.gemini/GEMINI.md & skills/{mars,solutioning,make-cards}/SKILL.md"
 }
 
 _uninstall_gemini() {
     _remove_marker_block "$HOME/.gemini/GEMINI.md"
-    rm -rf "$HOME/.gemini/skills/mars"
+    rm -rf "$HOME/.gemini/skills/mars" "$HOME/.gemini/skills/solutioning" "$HOME/.gemini/skills/make-cards"
     log_ok "Removed Gemini CLI integration."
 }
 

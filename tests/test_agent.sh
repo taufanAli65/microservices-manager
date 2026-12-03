@@ -78,6 +78,7 @@ assert_exit_nonzero $? "mars agent detect exits non-zero outside MARS projects"
 ctx_json=$("$MARS_BIN" agent context --dir "$WS/wallet-service" --format json 2>&1)
 assert_eq "apollo" "$(printf '%s' "$ctx_json" | jq -r '.project')" "context json has project apollo"
 assert_eq "wallet-service" "$(printf '%s' "$ctx_json" | jq -r '.current_repo')" "context json identifies current_repo"
+assert_eq "false" "$(printf '%s' "$ctx_json" | jq -r '.graph.codegraph_indexed')" "context json reports codegraph_indexed=false when .codegraph missing"
 assert_eq "apollo-api-design" "$(printf '%s' "$ctx_json" | jq -r '.convention.skills[0].name')" "convention skill frontmatter name parsed"
 assert_contains "$(printf '%s' "$ctx_json" | jq -r '.convention.skills[0].description')" "Standard REST API contract" "convention skill folded YAML description parsed"
 assert_contains "$(printf '%s' "$ctx_json" | jq -r '.convention.rules[0]')" "java-style.md" "convention rules/*.md discovered"
@@ -88,9 +89,17 @@ assert_not_contains "$(printf '%s' "$ctx_json" | jq -r '.convention.docs[]')" ".
 
 ctx_prompt=$("$MARS_BIN" agent context --dir "$WS/wallet-service" --format prompt 2>&1)
 assert_contains "$ctx_prompt" "[MARS_CONTEXT]" "prompt context starts with marker"
+assert_contains "$ctx_prompt" "Intra-Service CodeGraph: not indexed" "prompt reports CodeGraph not indexed when .codegraph missing"
 assert_contains "$ctx_prompt" "apollo-convention/AGENTS.md" "prompt includes AGENTS.md path"
 assert_contains "$ctx_prompt" "apollo-api-design" "prompt includes discovered skill"
 assert_contains "$ctx_prompt" "wallet-service --[http_call (1)]--> auth-service: POST /api/v1/tokens/verify" "prompt includes cross-service graph neighbor"
+
+# Simulate CodeGraph indexed in wallet-service
+mkdir -p "$WS/wallet-service/.codegraph"
+ctx_json_cg=$("$MARS_BIN" agent context --dir "$WS/wallet-service" --format json 2>&1)
+assert_eq "true" "$(printf '%s' "$ctx_json_cg" | jq -r '.graph.codegraph_indexed')" "context json reports codegraph_indexed=true when .codegraph exists"
+ctx_prompt_cg=$("$MARS_BIN" agent context --dir "$WS/wallet-service" --format prompt 2>&1)
+assert_contains "$ctx_prompt_cg" "Intra-Service CodeGraph: indexed (.codegraph/ present" "prompt reports CodeGraph indexed when .codegraph exists"
 
 # ---------------------------------------------------------
 # 3. Multi-agent install --all preserves existing user rules & is idempotent
@@ -113,9 +122,25 @@ assert_file_exists "$HOME/.gemini/config/plugins/mars/mcp_server.sh" "Antigravit
 assert_file_exists "$HOME/.gemini/config/plugins/mars/hooks/session_start.sh" "Antigravity session_start.sh installed"
 assert_file_exists "$HOME/.gemini/config/plugins/mars/rules/AGENTS.md" "Antigravity plugin rule installed"
 assert_file_exists "$HOME/.gemini/config/plugins/mars/skills/mars/SKILL.md" "Antigravity plugin skill installed"
+assert_file_exists "$HOME/.gemini/config/plugins/mars/skills/solutioning/SKILL.md" "Antigravity solutioning skill installed"
+assert_file_exists "$HOME/.gemini/config/plugins/mars/skills/solutioning/references/template.md" "Antigravity solutioning template installed"
+assert_file_exists "$HOME/.gemini/config/plugins/mars/skills/make-cards/SKILL.md" "Antigravity make-cards skill installed"
+assert_file_exists "$HOME/.gemini/config/plugins/mars/skills/make-cards/references/template.md" "Antigravity make-cards template installed"
 assert_file_exists "$HOME/.cursor/rules/mars.mdc" "Cursor rule installed"
 assert_file_exists "$HOME/.claude/skills/mars/SKILL.md" "Claude skill installed"
+assert_file_exists "$HOME/.claude/skills/solutioning/SKILL.md" "Claude solutioning skill installed"
+assert_file_exists "$HOME/.claude/skills/solutioning/references/template.md" "Claude solutioning template installed"
+assert_file_exists "$HOME/.claude/skills/make-cards/SKILL.md" "Claude make-cards skill installed"
+assert_file_exists "$HOME/.claude/skills/make-cards/references/template.md" "Claude make-cards template installed"
 assert_file_exists "$HOME/.gemini/skills/mars/SKILL.md" "Gemini CLI skill installed"
+assert_file_exists "$HOME/.gemini/skills/solutioning/SKILL.md" "Gemini CLI solutioning skill installed"
+assert_file_exists "$HOME/.gemini/skills/solutioning/references/template.md" "Gemini CLI solutioning template installed"
+assert_file_exists "$HOME/.gemini/skills/make-cards/SKILL.md" "Gemini CLI make-cards skill installed"
+assert_file_exists "$HOME/.gemini/skills/make-cards/references/template.md" "Gemini CLI make-cards template installed"
+
+assert_contains "$(cat "$HOME/.gemini/config/plugins/mars/skills/solutioning/SKILL.md")" "name: solutioning" "solutioning skill frontmatter name present"
+assert_not_contains "$(cat "$HOME/.gemini/config/plugins/mars/skills/solutioning/SKILL.md")" "__MARS_BIN__" "solutioning skill renders __MARS_BIN__ placeholder"
+assert_contains "$(cat "$HOME/.gemini/config/plugins/mars/skills/make-cards/SKILL.md")" "name: make-cards" "make-cards skill frontmatter name present"
 
 assert_contains "$(cat "$HOME/.claude/CLAUDE.md")" "# My Existing Claude Rules" "existing Claude rules preserved"
 assert_eq "1" "$(grep -c '<!-- MARS_START -->' "$HOME/.claude/CLAUDE.md")" "idempotent install produces exactly 1 MARS block in CLAUDE.md"
@@ -156,6 +181,10 @@ assert_contains "$status_out" "[installed]" "agent status shows installed"
 
 "$MARS_BIN" agent uninstall --all >/dev/null 2>&1
 assert_file_not_exists "$HOME/.gemini/config/plugins/mars" "Antigravity plugin removed on uninstall"
+assert_file_not_exists "$HOME/.claude/skills/solutioning" "Claude solutioning skill removed on uninstall"
+assert_file_not_exists "$HOME/.claude/skills/make-cards" "Claude make-cards skill removed on uninstall"
+assert_file_not_exists "$HOME/.gemini/skills/solutioning" "Gemini CLI solutioning skill removed on uninstall"
+assert_file_not_exists "$HOME/.gemini/skills/make-cards" "Gemini CLI make-cards skill removed on uninstall"
 assert_file_not_exists "$HOME/.cursor/rules/mars.mdc" "Cursor rule removed on uninstall"
 assert_contains "$(cat "$HOME/.claude/CLAUDE.md")" "# My Existing Claude Rules" "uninstall keeps user's original CLAUDE.md content"
 assert_not_contains "$(cat "$HOME/.claude/CLAUDE.md")" "<!-- MARS_START -->" "uninstall strips MARS marker block from CLAUDE.md"

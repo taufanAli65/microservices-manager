@@ -39,6 +39,13 @@ agent_generate_context_json() {
         fi
     fi
 
+    local has_codegraph=false
+    if [ -n "$ACTIVE_CURRENT_REPO" ] && [ -d "$ACTIVE_ROOT_DIR/$ACTIVE_CURRENT_REPO/.codegraph" ]; then
+        has_codegraph=true
+    elif [ -z "$ACTIVE_CURRENT_REPO" ] && [ -d "$ACTIVE_ROOT_DIR/.codegraph" ]; then
+        has_codegraph=true
+    fi
+
     jq -n \
         --arg project "$ACTIVE_PROJECT_NAME" \
         --arg root "$ACTIVE_ROOT_DIR" \
@@ -49,6 +56,7 @@ agent_generate_context_json() {
         --argjson repos "$repos_json" \
         --argjson convention "$conv_json" \
         --argjson has_graph "$has_graph" \
+        --argjson has_codegraph "$has_codegraph" \
         --argjson graph_deps "$deps_json" \
         '{
             detected: true,
@@ -62,6 +70,7 @@ agent_generate_context_json() {
             convention: $convention,
             graph: {
                 initialized: $has_graph,
+                codegraph_indexed: $has_codegraph,
                 current_service_deps: $graph_deps
             }
         }'
@@ -72,7 +81,7 @@ agent_generate_context_prompt() {
     local ctx_json
     ctx_json=$(agent_generate_context_json "$target_dir") || return 1
 
-    local project root cur_repo bmode dbranch conv_dir conv_exists conv_path has_graph
+    local project root cur_repo bmode dbranch conv_dir conv_exists conv_path has_graph has_codegraph
     project=$(printf '%s' "$ctx_json" | jq -r '.project')
     root=$(printf '%s' "$ctx_json" | jq -r '.root')
     cur_repo=$(printf '%s' "$ctx_json" | jq -r '.current_repo')
@@ -82,6 +91,7 @@ agent_generate_context_prompt() {
     conv_exists=$(printf '%s' "$ctx_json" | jq -r '.convention.exists')
     conv_path=$(printf '%s' "$ctx_json" | jq -r '.convention.path')
     has_graph=$(printf '%s' "$ctx_json" | jq -r '.graph.initialized')
+    has_codegraph=$(printf '%s' "$ctx_json" | jq -r '.graph.codegraph_indexed')
 
     local repos_csv
     repos_csv=$(printf '%s' "$ctx_json" | jq -r '.repos | join(", ")')
@@ -94,6 +104,11 @@ agent_generate_context_prompt() {
         local resolved_b
         resolved_b=$(resolve_target_branch "$project" "$cur_repo")
         echo "- Active Service Repo: ${cur_repo} (sync/default branch: ${resolved_b})"
+    fi
+    if [ "$has_codegraph" = "true" ]; then
+        echo "- Intra-Service CodeGraph: indexed (.codegraph/ present — call codegraph_explore MCP first for multi-class/flow exploration)"
+    elif [ -n "$cur_repo" ]; then
+        echo "- Intra-Service CodeGraph: not indexed (use grep/read_file; run 'mars graph init' to index)"
     fi
     echo "- Branch Strategy: ${bmode} (project default: ${dbranch})"
     echo "- Sibling Repos: ${repos_csv}"
