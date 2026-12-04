@@ -123,6 +123,8 @@ When an agent opens a MARS-registered project root, a domain folder, or **any** 
 - **`/solutioning`**: Inside any MARS-registered workspace, automatically explores `[MARS_CONTEXT]`, cross-service dependencies/blast radius (`mars graph`), project conventions, and the active codebase, runs an interactive one-question-at-a-time `/grill-me` interview, and generates a standardized 8-section **Solutioning Document** (*Metadata Header, Executive Summary, Problem Statement, Solution Architecture, Implementation Phases, Migration Strategy, Success Criteria, Risk Assessment*) saved centrally at `<Project Root>/.mars/solutioning/<YYYY-MM-DD>-<slug>.md` (plus an Antigravity Artifact).
 - **`/make-cards`**: Breaks down a Solutioning Document into Jira cards (*User Story Title, 10–20 word Description, technical Definition of Done, non-technical Acceptance Criteria, and Story Point 1/2/3/5*). Requires an existing solutioning artifact in chat, a combined `/solutioning /make-cards` invocation, or an attached solutioning document file (strictly rejected otherwise).
 
+Panduan pemakaian lengkap (Bahasa Indonesia): [`docs/PANDUAN.md`](docs/PANDUAN.md).
+
 ## Directory Structure
 ```text
 microservices-manager/
