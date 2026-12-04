@@ -95,6 +95,7 @@ _install_antigravity() {
     _render_agent_template "$MARS_ROOT/templates/agent/antigravity/SKILL.md" > "$plugin_dir/skills/mars/SKILL.md"
     _install_bundled_skill "solutioning" "$plugin_dir/skills/solutioning"
     _install_bundled_skill "make-cards" "$plugin_dir/skills/make-cards"
+    _install_bundled_skill "review" "$plugin_dir/skills/review"
 
     log_ok "Installed Antigravity global plugin -> $plugin_dir"
 }
@@ -115,12 +116,13 @@ _install_claude() {
     _render_agent_template "$MARS_ROOT/templates/agent/antigravity/SKILL.md" > "$HOME/.claude/skills/mars/SKILL.md"
     _install_bundled_skill "solutioning" "$HOME/.claude/skills/solutioning"
     _install_bundled_skill "make-cards" "$HOME/.claude/skills/make-cards"
-    log_ok "Installed Claude Code integration -> $HOME/.claude/CLAUDE.md & skills/{mars,solutioning,make-cards}/SKILL.md"
+    _install_bundled_skill "review" "$HOME/.claude/skills/review"
+    log_ok "Installed Claude Code integration -> $HOME/.claude/CLAUDE.md & skills/{mars,solutioning,make-cards,review}/SKILL.md"
 }
 
 _uninstall_claude() {
     _remove_marker_block "$HOME/.claude/CLAUDE.md"
-    rm -rf "$HOME/.claude/skills/mars" "$HOME/.claude/skills/solutioning" "$HOME/.claude/skills/make-cards"
+    rm -rf "$HOME/.claude/skills/mars" "$HOME/.claude/skills/solutioning" "$HOME/.claude/skills/make-cards" "$HOME/.claude/skills/review"
     log_ok "Removed Claude Code integration."
 }
 
@@ -141,12 +143,13 @@ _install_gemini() {
     _render_agent_template "$MARS_ROOT/templates/agent/antigravity/SKILL.md" > "$HOME/.gemini/skills/mars/SKILL.md"
     _install_bundled_skill "solutioning" "$HOME/.gemini/skills/solutioning"
     _install_bundled_skill "make-cards" "$HOME/.gemini/skills/make-cards"
-    log_ok "Installed Gemini CLI integration -> $HOME/.gemini/GEMINI.md & skills/{mars,solutioning,make-cards}/SKILL.md"
+    _install_bundled_skill "review" "$HOME/.gemini/skills/review"
+    log_ok "Installed Gemini CLI integration -> $HOME/.gemini/GEMINI.md & skills/{mars,solutioning,make-cards,review}/SKILL.md"
 }
 
 _uninstall_gemini() {
     _remove_marker_block "$HOME/.gemini/GEMINI.md"
-    rm -rf "$HOME/.gemini/skills/mars" "$HOME/.gemini/skills/solutioning" "$HOME/.gemini/skills/make-cards"
+    rm -rf "$HOME/.gemini/skills/mars" "$HOME/.gemini/skills/solutioning" "$HOME/.gemini/skills/make-cards" "$HOME/.gemini/skills/review"
     log_ok "Removed Gemini CLI integration."
 }
 
@@ -204,6 +207,118 @@ agent_status_all() {
     else
         echo -e "  Codex CLI   : ${DIM}[not installed]${NC}"
     fi
+
+    local gh_mcp_cfg="$HOME/.gemini/config/mcp_config.json"
+    if [ -f "$gh_mcp_cfg" ] && jq -e '.mcpServers.github != null' "$gh_mcp_cfg" >/dev/null 2>&1; then
+        local gh_mode="stdio"
+        if jq -e '.mcpServers.github.url != null' "$gh_mcp_cfg" >/dev/null 2>&1; then
+            gh_mode="remote"
+        fi
+        echo -e "  GitHub MCP  : ${GREEN}[configured: ${gh_mode}]${NC} ($gh_mcp_cfg)"
+    else
+        echo -e "  GitHub MCP  : ${DIM}[not configured]${NC} (run 'mars agent setup-github-mcp')"
+    fi
+}
+
+# Safely configure GitHub MCP in ~/.gemini/config/mcp_config.json via atomic jq merge
+agent_setup_github_mcp() {
+    local mode="remote"
+    local token=""
+    local cfg_path="$HOME/.gemini/config/mcp_config.json"
+    local dry_run=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --mode)     [ $# -lt 2 ] && { log_err "Option '$1' requires a value."; return 1; }; mode="$2"; shift 2 ;;
+            --token)    [ $# -lt 2 ] && { log_err "Option '$1' requires a value."; return 1; }; token="$2"; shift 2 ;;
+            --config)   [ $# -lt 2 ] && { log_err "Option '$1' requires a value."; return 1; }; cfg_path="$2"; shift 2 ;;
+            --dry-run)  dry_run=1; shift ;;
+            -h|--help)
+                echo -e "${BLUE}Usage: mars agent setup-github-mcp [options]${NC}"
+                echo ""
+                echo "Options:"
+                echo "  --mode <remote|stdio>   Transport mode (default: remote Streamable HTTP)"
+                echo "  --token <pat>           GitHub PAT (defaults to GITHUB_PERSONAL_ACCESS_TOKEN, GITHUB_TOKEN, gh auth token, or prompt)"
+                echo "  --config <path>         Target mcp_config.json (default: ~/.gemini/config/mcp_config.json)"
+                echo "  --dry-run               Print merged JSON preview (token redacted) without writing file"
+                return 0
+                ;;
+            *)          shift ;;
+        esac
+    done
+
+    if [ "$mode" != "remote" ] && [ "$mode" != "stdio" ]; then
+        log_err "Unsupported mode '$mode'. Use 'remote' or 'stdio'."
+        return 1
+    fi
+
+    if [ -z "$token" ] && [ -n "${GITHUB_PERSONAL_ACCESS_TOKEN:-}" ]; then
+        token="$GITHUB_PERSONAL_ACCESS_TOKEN"
+    fi
+    if [ -z "$token" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
+        token="$GITHUB_TOKEN"
+    fi
+    if [ -z "$token" ] && has_cmd "gh"; then
+        token=$(gh auth token 2>/dev/null || true)
+    fi
+    if [ -z "$token" ] && [ "$dry_run" -eq 0 ] && [ -t 0 ]; then
+        printf "Enter GitHub Personal Access Token (recommended: read-only PR & Contents): " >&2
+        read -r -s token
+        echo "" >&2
+    fi
+
+    if [ -z "$token" ]; then
+        if [ "$dry_run" -eq 1 ]; then
+            token="<GITHUB_PERSONAL_ACCESS_TOKEN>"
+        else
+            log_err "GitHub token not provided. Pass --token <pat>, export GITHUB_PERSONAL_ACCESS_TOKEN, or run 'gh auth login'."
+            return 1
+        fi
+    fi
+
+    local entry_token="$token"
+    if [ "$dry_run" -eq 1 ] && [ "$token" != "<GITHUB_PERSONAL_ACCESS_TOKEN>" ]; then
+        entry_token="***REDACTED***"
+    fi
+
+    local entry_json
+    if [ "$mode" = "remote" ]; then
+        entry_json=$(jq -n --arg tok "$entry_token" \
+            '{url: "https://api.githubcopilot.com/mcp/", headers: {Authorization: ("Bearer " + $tok)}}')
+    else
+        entry_json=$(jq -n --arg tok "$entry_token" \
+            '{command: "github-mcp-server", args: ["stdio"], env: {GITHUB_PERSONAL_ACCESS_TOKEN: $tok}}')
+    fi
+
+    local base_json='{"mcpServers":{}}'
+    if [ -f "$cfg_path" ]; then
+        if jq -e 'type == "object"' "$cfg_path" >/dev/null 2>&1; then
+            base_json=$(cat "$cfg_path")
+        else
+            log_err "Existing config is not valid JSON: $cfg_path"
+            return 1
+        fi
+    fi
+
+    local merged_json
+    merged_json=$(printf '%s' "$base_json" | jq --argjson gh "$entry_json" '.mcpServers = ((.mcpServers // {}) + {github: $gh})')
+
+    if [ "$dry_run" -eq 1 ]; then
+        printf '%s\n' "$merged_json"
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$cfg_path")"
+    local tmp_file="${cfg_path}.tmp.$$"
+    (umask 077 && printf '%s\n' "$merged_json" > "$tmp_file")
+    chmod 600 "$tmp_file"
+    mv "$tmp_file" "$cfg_path"
+
+    log_ok "Configured GitHub MCP (${mode}) in ${cfg_path} (permissions: 600)."
+    if [ "$mode" = "stdio" ] && ! has_cmd "github-mcp-server"; then
+        log_warn "'github-mcp-server' binary not found in PATH. Install it or switch to '--mode remote'."
+    fi
+    return 0
 }
 
 # Auto-detect installed agent directories when no explicit flags are passed

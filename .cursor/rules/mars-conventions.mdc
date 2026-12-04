@@ -1,0 +1,14 @@
+---
+description: Enforce MARS Pure Bash, Bash 3.2, scanner, query, MCP, localization, and testing conventions
+globs: ["**/*"]
+alwaysApply: true
+---
+
+# MARS Development Conventions
+
+Before designing, adding, or modifying any code, scanner, query, MCP tool, template, or test in this repository, you MUST read and strictly follow `AGENTS.md` and `docs/CONVENTIONS.md`.
+
+Key non-negotiable checks:
+- Pure Bash modular architecture (no Node/Python/compiled core deps) and strict Bash 3.2 compatibility.
+- Keep v1.0.0 CLI flags, v2.0 subcommands, `mcp_server.sh`, and `locales/{en,id}.sh` in sync.
+- Run `bash -n` on modified `.sh` files and `bash tests/run_all.sh` before finishing.
