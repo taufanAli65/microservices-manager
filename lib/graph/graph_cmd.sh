@@ -93,16 +93,16 @@ run_graph_help() {
     echo -e "${BLUE}Usage: mars graph <subcommand> [options]${NC}"
     echo ""
     echo "Subcommands:"
-    echo "  init [-i <project>] [--no-codegraph]             Initialize local CodeGraph + Cross-Service SQLite graph"
-    echo "  sync [-i <project>] [--no-codegraph]             Refresh CodeGraph + Cross-Service SQLite graph"
-    echo "  status [-i <project>]                            Show graph statistics and indexed services"
-    echo "  deps <service> [-i <project>] [--json]           Show upstream callers & downstream dependencies"
-    echo "  impact <service> [--depth N] [-i <p>] [--json]   Show transitive blast radius if <service> changes"
-    echo "  query <keyword> [-i <project>]                   Search endpoints, topics, RPCs, and cross-service edges"
-    echo "  explore <query> [-r <repo>] [-i <project>]       Run CodeGraph explore + cross-service context"
-    echo "  link <src> <dst> [-t <type>] [-d <detail>]       Add persistent manual/agent cross-service edge"
-    echo "  unlink <src> <dst> [-d <detail>]                 Remove/suppress a cross-service edge"
-    echo "  export [--format mermaid|json|dot] [-o <file>]   Export cross-service graph"
+    echo "  init [-i <project>] [--no-codegraph]                          Initialize local CodeGraph + Cross-Service SQLite graph"
+    echo "  sync [-i <project>] [--no-codegraph]                          Refresh CodeGraph + Cross-Service SQLite graph"
+    echo "  status [-i <project>]                                         Show graph statistics and indexed services"
+    echo "  deps <service> [--filter <kw>] [-t <type>] [-i <p>] [--json]  Show upstream callers & downstream dependencies"
+    echo "  impact <service> [--depth N] [--filter <kw>] [-t <type>] [--json]  Show transitive blast radius if <service> changes"
+    echo "  query <keyword> [--service <svc>] [-t <type>] [--limit N] [--json] Search endpoints, topics, RPCs, and cross-service edges"
+    echo "  explore <query> [-r <repo>] [-i <project>]                    Run CodeGraph explore + query-filtered cross-service context"
+    echo "  link <src> <dst> [-t <type>] [-d <detail>]                    Add persistent manual/agent cross-service edge"
+    echo "  unlink <src> <dst> [-d <detail>]                              Remove/suppress a cross-service edge"
+    echo "  export [--format mermaid|json|dot] [-o <file>]                Export cross-service graph"
 }
 
 run_graph_cmd() {
@@ -113,12 +113,15 @@ run_graph_cmd() {
 
     local target_project=""
     local filter_repo=""
+    local filter_service=""
+    local filter_kw=""
+    local filter_type=""
+    local limit=25
     local skip_cg=0
     local as_json=0
     local depth=3
     local fmt="mermaid"
     local out_file=""
-    local link_type="manual"
     local link_detail=""
     local positional=()
 
@@ -126,12 +129,15 @@ run_graph_cmd() {
         case "$1" in
             -i|-I|-inventory|--project) target_project="$2"; shift 2 ;;
             -r|-repo|--repo)            filter_repo="$2"; shift 2 ;;
+            --service|-s)               filter_service="$2"; shift 2 ;;
+            --filter|--query|-q)        filter_kw="$2"; shift 2 ;;
+            --limit)                    limit="$2"; shift 2 ;;
             --no-codegraph)             skip_cg=1; shift ;;
             --json)                     as_json=1; shift ;;
             --depth)                    depth="$2"; shift 2 ;;
             -f|--format)                fmt="$2"; shift 2 ;;
             -o|--out|--output)          out_file="$2"; shift 2 ;;
-            -t|--type)                  link_type="$2"; shift 2 ;;
+            -t|--type)                  filter_type="$2"; shift 2 ;;
             -d|--detail)                link_detail="$2"; shift 2 ;;
             *)                          positional+=("$1"); shift ;;
         esac
@@ -157,7 +163,7 @@ run_graph_cmd() {
                 log_err "Specify a service name: mars graph deps <service>"
                 exit 1
             fi
-            graph_show_deps "$ACTIVE_PROJECT_NAME" "$svc" "$as_json"
+            graph_show_deps "$ACTIVE_PROJECT_NAME" "$svc" "$as_json" "$filter_kw" "$filter_type"
             ;;
         impact)
             resolve_project_or_context "$target_project" || exit 1
@@ -166,16 +172,16 @@ run_graph_cmd() {
                 log_err "Specify a service name: mars graph impact <service>"
                 exit 1
             fi
-            graph_show_impact "$ACTIVE_PROJECT_NAME" "$svc" "$depth" "$as_json"
+            graph_show_impact "$ACTIVE_PROJECT_NAME" "$svc" "$depth" "$as_json" "$filter_kw" "$filter_type"
             ;;
         query)
             resolve_project_or_context "$target_project" || exit 1
-            local kw="${positional[0]:-}"
+            local kw="${positional[*]:-}"
             if [ -z "$kw" ]; then
                 log_err "Specify a search keyword: mars graph query <keyword>"
                 exit 1
             fi
-            graph_search_query "$ACTIVE_PROJECT_NAME" "$kw"
+            graph_search_query "$ACTIVE_PROJECT_NAME" "$kw" "${filter_service:-$filter_repo}" "$filter_type" "$limit" "$as_json"
             ;;
         explore)
             resolve_project_or_context "$target_project" || exit 1
@@ -189,10 +195,18 @@ run_graph_cmd() {
                 echo -e "${BLUE}=== Layer 1: CodeGraph Explore (${repo}) ===${NC}"
                 codegraph_explore_repo "$ACTIVE_ROOT_DIR/$repo" "$q" || true
                 echo ""
-                echo -e "${BLUE}=== Layer 2: Cross-Service Context (${repo}) ===${NC}"
-                graph_show_deps "$ACTIVE_PROJECT_NAME" "$repo" 0 || true
+                echo -e "${BLUE}=== Layer 2: Relevant Cross-Service Context (${repo} | query: '${q}') ===${NC}"
+                local filtered_json up_n down_n
+                filtered_json=$(graph_show_deps "$ACTIVE_PROJECT_NAME" "$repo" 1 "$q" "$filter_type" 2>/dev/null || echo "")
+                up_n=$(printf '%s' "$filtered_json" | jq -r '.upstream_callers | length' 2>/dev/null || echo "0")
+                down_n=$(printf '%s' "$filtered_json" | jq -r '.downstream_dependencies | length' 2>/dev/null || echo "0")
+                if [ "${up_n:-0}" -gt 0 ] || [ "${down_n:-0}" -gt 0 ]; then
+                    graph_show_deps "$ACTIVE_PROJECT_NAME" "$repo" 0 "$q" "$filter_type" || true
+                else
+                    echo -e "  ${DIM}(no cross-service edges matching '${q}' for ${repo}; run 'mars graph deps ${repo}' for full dependencies)${NC}"
+                fi
             else
-                graph_search_query "$ACTIVE_PROJECT_NAME" "$q"
+                graph_search_query "$ACTIVE_PROJECT_NAME" "$q" "$filter_service" "$filter_type" "$limit" "$as_json"
             fi
             ;;
         link)
@@ -203,6 +217,7 @@ run_graph_cmd() {
                 log_err "Usage: mars graph link <src_service> <dst_service> [-t <type>] [-d <detail>]"
                 exit 1
             fi
+            local link_type="${filter_type:-manual}"
             local det="${link_detail:-manual-link}"
             graph_override_add_link "$ACTIVE_PROJECT_NAME" "$src" "$dst" "$link_type" "$det"
             local db

@@ -101,6 +101,14 @@ assert_eq "true" "$(printf '%s' "$ctx_json_cg" | jq -r '.graph.codegraph_indexed
 ctx_prompt_cg=$("$MARS_BIN" agent context --dir "$WS/wallet-service" --format prompt 2>&1)
 assert_contains "$ctx_prompt_cg" "Intra-Service CodeGraph: indexed (.codegraph/ present" "prompt reports CodeGraph indexed when .codegraph exists"
 
+# Verify compact [MARS_CONTEXT] caps detail list at 3 items + (+N more)
+(cd "$WS" && "$MARS_BIN" graph link wallet-service auth-service -t http_call -d "POST /api/v1/tokens/x-refresh" >/dev/null 2>&1)
+(cd "$WS" && "$MARS_BIN" graph link wallet-service auth-service -t http_call -d "POST /api/v1/tokens/y-revoke" >/dev/null 2>&1)
+(cd "$WS" && "$MARS_BIN" graph link wallet-service auth-service -t http_call -d "POST /api/v1/tokens/z-keys" >/dev/null 2>&1)
+ctx_prompt_capped=$("$MARS_BIN" agent context --dir "$WS/wallet-service" --format prompt 2>&1)
+assert_contains "$ctx_prompt_capped" "wallet-service --[http_call (4)]--> auth-service:" "prompt groups all 4 edges between wallet-service and auth-service"
+assert_contains "$ctx_prompt_capped" "(+1 more)" "prompt caps detail list at 3 examples and shows (+1 more)"
+
 # ---------------------------------------------------------
 # 3. Multi-agent install --all preserves existing user rules & is idempotent
 # ---------------------------------------------------------
@@ -163,10 +171,11 @@ assert_eq "{}" "$(printf '%s' "$hook_out" | jq -c '.')" "SessionStart hook outpu
 
 # 4c. Pure Bash MCP Server JSON-RPC 2.0 contract & strict workspace isolation verification
 MCP_SCRIPT="$HOME/.gemini/config/plugins/mars/mcp_server.sh"
-mcp_out=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://%s"}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mars_graph_deps","arguments":{"service":"wallet-service","dir":"%s"}}}\n' "$WS/wallet-service" "$WS/wallet-service" | "$MCP_SCRIPT")
+mcp_out=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://%s"}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mars_graph_deps","arguments":{"service":"wallet-service","dir":"%s","filter":"tokens","type":"http_call"}}}\n{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mars_graph_query","arguments":{"keyword":"tokens verify","dir":"%s","type":"http_call","json":true}}}\n' "$WS/wallet-service" "$WS/wallet-service" "$WS/wallet-service" | "$MCP_SCRIPT")
 assert_contains "$mcp_out" '"serverInfo":{"name":"mars"' "MCP initialize returns serverInfo"
 assert_contains "$mcp_out" '"name":"mars_graph_impact"' "MCP tools/list exposes mars_graph_impact"
-assert_contains "$mcp_out" 'POST /api/v1/tokens/verify' "MCP tools/call mars_graph_deps returns graph edge"
+assert_contains "$mcp_out" 'POST /api/v1/tokens/verify' "MCP tools/call mars_graph_deps with filter returns graph edge"
+assert_contains "$mcp_out" '"id":4' "MCP tools/call mars_graph_query with multi-token & type succeeds"
 
 # 4d. MCP Server blocks queries from a non-MARS workspace (even if pointing dir at a MARS repo)
 mcp_blocked=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://%s"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mars_graph_deps","arguments":{"service":"wallet-service","dir":"%s"}}}\n' "$TEST_TMP_BASE" "$WS/wallet-service" | "$MCP_SCRIPT")

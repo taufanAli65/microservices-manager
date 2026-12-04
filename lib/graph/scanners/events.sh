@@ -22,14 +22,22 @@ scan_event_relations() {
 
         if [ -s "$code_files" ]; then
             tr '\n' '\0' < "$code_files" | xargs -0 awk '
+                function is_noise_topic(t,    low) {
+                    low = tolower(t)
+                    if (low ~ /^(content-type|content-length|content-encoding|accept-encoding|cache-control|user-agent|authorization|x-[a-z0-9-]+|utf-8|utf-16|iso-8859-[0-9]+|en-us|id-id|yyyy-mm-dd)$/) return 1
+                    if (low ~ /^(error\.message|error\.code|error\.stack|data-change|state-change|state\.update|dom-content-loaded|before-unload|uncaught-exception|unhandled-rejection|app\.ready|app\.start|app\.stop|db\.connect|db\.error|http\.request|http\.response|socket\.connect|socket\.disconnect|ws\.open|ws\.close|ws\.message|connection\.close|health\.check)$/) return 1
+                    if (low ~ /\.(json|yml|yaml|xml|html|css|js|ts|tsx|jsx|go|py|java|kt|php|rs|md|txt|log|env|sql|csv|pdf|png|jpg|svg)$/) return 1
+                    if (low ~ /^[0-9._:-]+$/) return 1
+                    return 0
+                }
                 function extract_topic(s,    t) {
                     if (match(s, /"[a-zA-Z0-9._:-]+"/)) {
                         t = substr(s, RSTART + 1, RLENGTH - 2)
-                        if (length(t) >= 3 && t ~ /[._:-]/ && t !~ /^https?:/ && t !~ /^\//) return t
+                        if (length(t) >= 3 && t ~ /[._:-]/ && t !~ /^https?:/ && t !~ /^\// && !is_noise_topic(t)) return t
                     }
                     if (match(s, /\x27[a-zA-Z0-9._:-]+\x27/)) {
                         t = substr(s, RSTART + 1, RLENGTH - 2)
-                        if (length(t) >= 3 && t ~ /[._:-]/ && t !~ /^https?:/ && t !~ /^\//) return t
+                        if (length(t) >= 3 && t ~ /[._:-]/ && t !~ /^https?:/ && t !~ /^\// && !is_noise_topic(t)) return t
                     }
                     return ""
                 }

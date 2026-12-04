@@ -93,6 +93,55 @@ _http_extract_routes_for_service() {
     rm -f "$code_files" "$spec_files" "$raw_routes" "$sql_batch"
 }
 
+_http_normalize_base_route() {
+    local route="$1"
+    # Strip path parameter placeholders (:id, {id}) and trailing slash
+    local norm
+    norm=$(printf '%s' "$route" | sed -E 's#/[:{][^/]+##g; s#/+$##')
+    printf '%s' "$norm"
+}
+
+_http_is_generic_route() {
+    local base_route="$1"
+    [ "${#base_route}" -lt 5 ] && return 0
+
+    local low
+    low=$(printf '%s' "$base_route" | tr '[:upper:]' '[:lower:]')
+
+    case "$low" in
+        /health|/health/*|/healthz|/healthcheck|/health-check|\
+        /ready|/readyz|/readiness|/live|/livez|/liveness|\
+        /metrics|/metrics/*|/status|/ping|/version|/info|\
+        /docs|/docs/*|/swagger|/swagger/*|/swagger-ui|/swagger-ui/*|\
+        /openapi|/openapi/*|/api-docs|/api-docs/*|/actuator|/actuator/*|\
+        /favicon.ico|/robots.txt|/graphql|\
+        /api|/api/v[0-9]|/api/v[0-9][0-9]|/v[0-9]|/v[0-9][0-9]|\
+        /internal|/public|/private|/admin|/webhook|/webhooks|/callback|/callbacks|\
+        /login|/logout|/auth|/token|/refresh|/register|/signup|/signin|\
+        /me|/profile|/users|/user|/items|/item|/list|/create|/update|/delete|\
+        /search|/export|/import|/upload|/download|/files|/config|/settings|\
+        /events|/jobs|/tasks|/logs|/audit|/notifications|/messages)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_http_route_segment_count() {
+    local base_route="$1"
+    printf '%s\n' "$base_route" | awk -F'/' '{
+        c = 0
+        for (i = 1; i <= NF; i++) {
+            if ($i != "") c++
+        }
+        print c
+    }'
+}
+
+_http_escape_ere() {
+    printf '%s' "$1" | sed 's/[.[\\*^$()+?{|]/\\&/g'
+}
+
 scan_http_relations() {
     local db="$1"
     local root_dir="$2"
@@ -106,11 +155,34 @@ scan_http_relations() {
         _http_extract_routes_for_service "$db" "$svc" "$repo_path"
     done
 
-    local routes_file
+    local routes_file route_counts_file
     routes_file=$(mktemp)
+    route_counts_file=$(mktemp)
     sqlite3 -separator $'\t' "$db" "SELECT DISTINCT service, identifier, method FROM endpoints WHERE protocol = 'http' AND length(identifier) >= 4;" > "$routes_file"
 
-    local target_svc norm_under norm_upper match_file rel_file
+    # Precompute how many distinct services own each normalized base_route (Bash 3.2 safe)
+    if [ -s "$routes_file" ]; then
+        awk -F '\t' '
+            {
+                svc = $1
+                r = $2
+                gsub(/\/[:{][^\/]+/, "", r)
+                sub(/\/+$/, "", r)
+                if (length(r) < 5) next
+                key = svc "|" r
+                if (!seen_pair[key]++) {
+                    owners[r]++
+                }
+            }
+            END {
+                for (r in owners) {
+                    printf "%s\t%d\n", r, owners[r]
+                }
+            }
+        ' "$routes_file" > "$route_counts_file"
+    fi
+
+    local target_svc norm_under norm_upper rel_file
     for svc in "${services[@]}"; do
         repo_path="$root_dir/$svc"
         [ -d "$repo_path" ] || continue
@@ -123,6 +195,9 @@ scan_http_relations() {
             rm -f "$svc_files"
             continue
         fi
+
+        # Track sibling services with explicit URL/host/env/FeignClient evidence from svc
+        local confirmed_targets="|"
 
         # (a) Outbound service URL / host / env var / FeignClient references
         local url_scan_files
@@ -140,6 +215,7 @@ scan_http_relations() {
                 hit=$(tr '\n' '\0' < "$url_scan_files" | xargs -0 grep -E -l "$pattern" 2>/dev/null | head -n 1 || true)
 
                 if [ -n "$hit" ]; then
+                    confirmed_targets="${confirmed_targets}${target_svc}|"
                     rel_file=$(rel_path_from_repo "$repo_path" "$hit")
                     graph_db_upsert_edge "$db" "$svc" "$target_svc" "http_call" "service-url:${target_svc}" "$rel_file" "high" "auto"
                 fi
@@ -148,6 +224,8 @@ scan_http_relations() {
         rm -f "$url_scan_files"
 
         # (b) Outbound HTTP client calls referencing routes exposed by sibling services
+        # Evidence-gated: skip generic boilerplate routes; require either explicit URL/host
+        # evidence to owner_svc OR a unique multi-segment route owned by only 1 service.
         if [ -s "$routes_file" ]; then
             local client_candidates client_files
             client_candidates=$(mktemp)
@@ -159,15 +237,35 @@ scan_http_relations() {
             rm -f "$client_candidates"
 
             if [ -s "$client_files" ]; then
-                local owner_svc route_path route_method base_route
+                local owner_svc route_path route_method base_route has_url_evidence owner_cnt seg_cnt esc_route route_re
                 while IFS=$'\t' read -r owner_svc route_path route_method; do
                     [ -z "$owner_svc" ] && continue
                     [ "$owner_svc" = "$svc" ] && continue
-                    base_route=$(printf '%s' "$route_path" | sed -E 's#/[:{][^/]+##g')
-                    [ "${#base_route}" -lt 5 ] && continue
 
+                    base_route=$(_http_normalize_base_route "$route_path")
+                    if _http_is_generic_route "$base_route"; then
+                        continue
+                    fi
+
+                    has_url_evidence=0
+                    case "$confirmed_targets" in
+                        *"|${owner_svc}|"*) has_url_evidence=1 ;;
+                    esac
+
+                    if [ "$has_url_evidence" -eq 0 ]; then
+                        owner_cnt=$(awk -F '\t' -v r="$base_route" '$1 == r { print $2; exit }' "$route_counts_file")
+                        owner_cnt="${owner_cnt:-0}"
+                        seg_cnt=$(_http_route_segment_count "$base_route")
+                        # Skip ambiguous routes owned by multiple services or single-segment routes without URL evidence
+                        if [ "$owner_cnt" -ne 1 ] || [ "$seg_cnt" -lt 2 ]; then
+                            continue
+                        fi
+                    fi
+
+                    esc_route=$(_http_escape_ere "$base_route")
+                    route_re="(^|[^a-zA-Z0-9_/-])${esc_route}([\"'/?#\`[:space:]]|$)"
                     local route_hit=""
-                    route_hit=$(tr '\n' '\0' < "$client_files" | xargs -0 grep -F -l "$base_route" 2>/dev/null | head -n 1 || true)
+                    route_hit=$(tr '\n' '\0' < "$client_files" | xargs -0 grep -E -l "$route_re" 2>/dev/null | head -n 1 || true)
 
                     if [ -n "$route_hit" ]; then
                         rel_file=$(rel_path_from_repo "$repo_path" "$route_hit")
@@ -181,5 +279,5 @@ scan_http_relations() {
         rm -f "$svc_files"
     done
 
-    rm -f "$routes_file"
+    rm -f "$routes_file" "$route_counts_file"
 }

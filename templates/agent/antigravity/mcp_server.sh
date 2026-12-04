@@ -160,12 +160,14 @@ _tools_list_json() {
   "tools": [
     {
       "name": "mars_graph_deps",
-      "description": "Get direct upstream callers and downstream dependencies for a microservice in the current workspace's MARS project. Only works when the active workspace belongs to that MARS project.",
+      "description": "Get direct upstream callers and downstream dependencies for a microservice in the current workspace's MARS project. Supports optional keyword/type filtering to return only relevant edges.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "service": { "type": "string", "description": "Service/repo name (e.g. fraud-service)" },
           "dir": { "type": "string", "description": "Current workspace directory inside the MARS project" },
+          "filter": { "type": "string", "description": "Optional keyword filter matching edge detail, relation type, or peer service" },
+          "type": { "type": "string", "description": "Optional relation type filter: http_call, grpc_call, event_flow, package_dep, or manual" },
           "json": { "type": "boolean", "description": "Return structured JSON instead of text" }
         },
         "required": ["service", "dir"]
@@ -173,13 +175,15 @@ _tools_list_json() {
     },
     {
       "name": "mars_graph_impact",
-      "description": "Trace multi-hop transitive blast radius across sibling microservices in the current workspace's MARS project. Only works when the active workspace belongs to that MARS project.",
+      "description": "Trace multi-hop transitive blast radius across sibling microservices in the current workspace's MARS project. Supports optional keyword/type filtering to scope impact to a specific endpoint, topic, or protocol.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "service": { "type": "string", "description": "Service/repo name (e.g. fraud-service)" },
           "dir": { "type": "string", "description": "Current workspace directory inside the MARS project" },
           "depth": { "type": "integer", "description": "Max hop depth (default: 3)" },
+          "filter": { "type": "string", "description": "Optional keyword filter scoping hop-1 edges to matching endpoint/topic/RPC" },
+          "type": { "type": "string", "description": "Optional relation type filter: http_call, grpc_call, event_flow, package_dep, or manual" },
           "json": { "type": "boolean", "description": "Return structured JSON instead of text" }
         },
         "required": ["service", "dir"]
@@ -187,12 +191,16 @@ _tools_list_json() {
     },
     {
       "name": "mars_graph_query",
-      "description": "Search endpoints, gRPC RPCs, event topics, internal packages, and cross-service edges within the current workspace's MARS project.",
+      "description": "Search endpoints, gRPC RPCs, event topics, internal packages, and relevant cross-service edges within the current workspace's MARS project using detail-first multi-token ranking.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "keyword": { "type": "string", "description": "Search keyword (route, topic, service, package)" },
-          "dir": { "type": "string", "description": "Current workspace directory inside the MARS project" }
+          "keyword": { "type": "string", "description": "Search keyword or multi-word query (route, topic, RPC, package, or service)" },
+          "dir": { "type": "string", "description": "Current workspace directory inside the MARS project" },
+          "service": { "type": "string", "description": "Optional service name to scope results to edges/endpoints involving that service" },
+          "type": { "type": "string", "description": "Optional relation type filter: http_call, grpc_call, event_flow, package_dep, or manual" },
+          "limit": { "type": "integer", "description": "Maximum results per section (default: 25)" },
+          "json": { "type": "boolean", "description": "Return structured JSON instead of text" }
         },
         "required": ["keyword", "dir"]
       }
@@ -256,39 +264,56 @@ _handle_tool_call() {
 
     case "$tool_name" in
         mars_graph_deps)
-            local svc as_json json_flag=0
+            local svc as_json json_flag=0 flt rtype
             svc=$(printf '%s' "$args_json" | jq -r '.service // empty')
+            flt=$(printf '%s' "$args_json" | jq -r '.filter // empty')
+            rtype=$(printf '%s' "$args_json" | jq -r '.type // empty')
             as_json=$(printf '%s' "$args_json" | jq -r '.json // false')
             [ "$as_json" = "true" ] && json_flag=1
             if [ "$FAST_PATH_READY" -eq 1 ] && [ -n "$MCP_VALIDATED_PROJECT" ]; then
-                out_text=$(graph_show_deps "$MCP_VALIDATED_PROJECT" "$svc" "$json_flag" 2>&1) || exit_code=$?
+                out_text=$(graph_show_deps "$MCP_VALIDATED_PROJECT" "$svc" "$json_flag" "$flt" "$rtype" 2>&1) || exit_code=$?
             else
                 local cmd_args=("graph" "deps" "$svc")
+                [ -n "$flt" ] && cmd_args+=("--filter" "$flt")
+                [ -n "$rtype" ] && cmd_args+=("-t" "$rtype")
                 [ "$json_flag" -eq 1 ] && cmd_args+=("--json")
                 out_text=$(cd "$work_dir" && "$MARS_BIN" "${cmd_args[@]}" 2>&1) || exit_code=$?
             fi
             ;;
         mars_graph_impact)
-            local svc depth as_json json_flag=0
+            local svc depth as_json json_flag=0 flt rtype
             svc=$(printf '%s' "$args_json" | jq -r '.service // empty')
             depth=$(printf '%s' "$args_json" | jq -r '.depth // 3')
+            flt=$(printf '%s' "$args_json" | jq -r '.filter // empty')
+            rtype=$(printf '%s' "$args_json" | jq -r '.type // empty')
             as_json=$(printf '%s' "$args_json" | jq -r '.json // false')
             [ "$as_json" = "true" ] && json_flag=1
             if [ "$FAST_PATH_READY" -eq 1 ] && [ -n "$MCP_VALIDATED_PROJECT" ]; then
-                out_text=$(graph_show_impact "$MCP_VALIDATED_PROJECT" "$svc" "$depth" "$json_flag" 2>&1) || exit_code=$?
+                out_text=$(graph_show_impact "$MCP_VALIDATED_PROJECT" "$svc" "$depth" "$json_flag" "$flt" "$rtype" 2>&1) || exit_code=$?
             else
                 local cmd_args=("graph" "impact" "$svc" "--depth" "$depth")
+                [ -n "$flt" ] && cmd_args+=("--filter" "$flt")
+                [ -n "$rtype" ] && cmd_args+=("-t" "$rtype")
                 [ "$json_flag" -eq 1 ] && cmd_args+=("--json")
                 out_text=$(cd "$work_dir" && "$MARS_BIN" "${cmd_args[@]}" 2>&1) || exit_code=$?
             fi
             ;;
         mars_graph_query)
-            local kw
+            local kw fsvc rtype lim as_json json_flag=0
             kw=$(printf '%s' "$args_json" | jq -r '.keyword // empty')
+            fsvc=$(printf '%s' "$args_json" | jq -r '.service // empty')
+            rtype=$(printf '%s' "$args_json" | jq -r '.type // empty')
+            lim=$(printf '%s' "$args_json" | jq -r '.limit // 25')
+            as_json=$(printf '%s' "$args_json" | jq -r '.json // false')
+            [ "$as_json" = "true" ] && json_flag=1
             if [ "$FAST_PATH_READY" -eq 1 ] && [ -n "$MCP_VALIDATED_PROJECT" ]; then
-                out_text=$(graph_search_query "$MCP_VALIDATED_PROJECT" "$kw" 2>&1) || exit_code=$?
+                out_text=$(graph_search_query "$MCP_VALIDATED_PROJECT" "$kw" "$fsvc" "$rtype" "$lim" "$json_flag" 2>&1) || exit_code=$?
             else
-                out_text=$(cd "$work_dir" && "$MARS_BIN" graph query "$kw" 2>&1) || exit_code=$?
+                local cmd_args=("graph" "query" "$kw" "--limit" "$lim")
+                [ -n "$fsvc" ] && cmd_args+=("--service" "$fsvc")
+                [ -n "$rtype" ] && cmd_args+=("-t" "$rtype")
+                [ "$json_flag" -eq 1 ] && cmd_args+=("--json")
+                out_text=$(cd "$work_dir" && "$MARS_BIN" "${cmd_args[@]}" 2>&1) || exit_code=$?
             fi
             ;;
         mars_graph_link)
