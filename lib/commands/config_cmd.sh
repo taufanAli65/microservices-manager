@@ -25,26 +25,34 @@ run_config_show() {
     echo -e "  Default Branch : ${YELLOW}${ACTIVE_DEFAULT_BRANCH}${NC}"
     echo -e "  Convention Dir : ${MAGENTA}${ACTIVE_CONVENTION_DIR:-none}${NC}"
     echo -e "  Config File    : ${DIM}${MARS_CONFIG_FILE}${NC}"
+    local key val
+    for key in $MARS_PROJECT_SETTABLE_KEYS; do
+        val=$(jq -c --arg p "$ACTIVE_PROJECT_NAME" --arg k "$key" '.projects[$p][$k] // empty' "$MARS_CONFIG_FILE")
+        [ -n "$val" ] && printf "  %-15s: ${DIM}%s${NC}\n" "$key" "$val"
+    done
     echo ""
     echo -e "  ${BOLD}Repositories:${NC}"
 
-    local r detected override effective role
-    for r in "${ACTIVE_REPOS[@]}"; do
-        detected=$(jq -r --arg p "$ACTIVE_PROJECT_NAME" --arg r "$r" '.projects[$p].repos[$r].branch // "main"' "$MARS_CONFIG_FILE")
-        override=$(jq -r --arg p "$ACTIVE_PROJECT_NAME" --arg r "$r" '.projects[$p].repos[$r].branch_override // empty' "$MARS_CONFIG_FILE")
-        role=$(jq -r --arg p "$ACTIVE_PROJECT_NAME" --arg r "$r" '.projects[$p].repos[$r].role // "service"' "$MARS_CONFIG_FILE")
-        effective=$(resolve_target_branch "$ACTIVE_PROJECT_NAME" "$r")
-
-        local extra=""
+    local r path detected override role effective extra
+    while IFS="$MARS_FS" read -r r path detected override role; do
+        [ -n "$r" ] || continue
+        effective=$(active_repo_branch "$r")
+        extra=""
         if [ -n "$override" ]; then
             extra=" ${MAGENTA}(override: $override)${NC}"
         fi
         if [ "$role" = "convention" ]; then
             extra="${extra} ${CYAN}[convention]${NC}"
         fi
+        if [ "$path" != "$r" ]; then
+            extra="${extra} ${DIM}[$path]${NC}"
+        fi
         printf "    ${CYAN}%-26s${NC} effective: ${GREEN}%-12s${NC} ${DIM}(detected: %s)${NC}%b\n" \
             "$r" "$effective" "$detected" "$extra"
-    done
+    done < <(jq -r --arg p "$ACTIVE_PROJECT_NAME" '
+        (.projects[$p].repos // {}) | to_entries | sort_by(.key)[]
+        | [.key, (.value.path // .key), (.value.branch // "main"), (.value.branch_override // ""), (.value.role // "service")]
+        | join("\u001f")' "$MARS_CONFIG_FILE")
 }
 
 run_config_rescan() {
@@ -59,7 +67,7 @@ run_config_rescan() {
     fi
 
     local repos_json
-    repos_json=$(scan_project_repos_json "$ACTIVE_ROOT_DIR" "$conv_dir" "$ACTIVE_PROJECT_NAME")
+    repos_json=$(scan_project_repos_json "$ACTIVE_ROOT_DIR" "$conv_dir" "$ACTIVE_PROJECT_NAME") || exit 1
 
     config_save_project \
         "$ACTIVE_PROJECT_NAME" \
@@ -72,6 +80,7 @@ run_config_rescan() {
     local count
     count=$(printf '%s' "$repos_json" | jq 'length')
     log_ok "Rescanned project '$ACTIVE_PROJECT_NAME' ($count repos, convention: ${conv_dir:-none})."
+    warn_domain_mapping_mismatch "$(project_domain_source_path "$ACTIVE_PROJECT_NAME" "$ACTIVE_ROOT_DIR")" "$repos_json"
 }
 
 run_config_help() {
@@ -83,6 +92,7 @@ run_config_help() {
     echo "  repo-branch <repo> <branch|auto> [-i <p>]   Override default branch for one repo"
     echo "  convention <dir|none> [-i <project>]        Set or clear convention folder (e.g. apollo-convention)"
     echo "  rescan [-i <project>]                       Re-scan git repos & default branches"
+    echo "  set <key> <json|null> [-i <project>]        Set project key: ignore, stack_conventions, url_rules, sync, domain_source"
     echo "  lang <en|id>                                Change CLI language"
 }
 
@@ -146,14 +156,31 @@ run_config_cmd() {
             if ! resolve_project_or_context "$target_project"; then
                 exit 1
             fi
-            if [ "$conv_val" != "none" ] && [ ! -d "$ACTIVE_ROOT_DIR/$conv_val" ]; then
-                log_warn "Directory '$ACTIVE_ROOT_DIR/$conv_val' does not exist yet; saving path anyway."
+            if [ "$conv_val" != "none" ] && [ ! -d "$(resolve_convention_path "$ACTIVE_ROOT_DIR" "$conv_val")" ]; then
+                log_warn "Directory '$(resolve_convention_path "$ACTIVE_ROOT_DIR" "$conv_val")' does not exist yet; saving path anyway."
             fi
             config_set_convention_dir "$ACTIVE_PROJECT_NAME" "$conv_val"
             log_ok "Convention folder for '$ACTIVE_PROJECT_NAME' set to '${conv_val}'."
             ;;
         rescan)
             run_config_rescan "$target_project"
+            ;;
+        set)
+            local set_key="${positional[0]:-}"
+            local set_val="${positional[1]:-}"
+            if [ -z "$set_key" ] || [ -z "$set_val" ]; then
+                log_err "Usage: mars config set <key> <json|null> [-i <project>]  (keys: $MARS_PROJECT_SETTABLE_KEYS)"
+                exit 1
+            fi
+            if ! resolve_project_or_context "$target_project"; then
+                exit 1
+            fi
+            config_set_project_key "$ACTIVE_PROJECT_NAME" "$set_key" "$set_val"
+            case $? in
+                0) printf "${GREEN}${TXT_CONFIG_SET_OK}${NC}\n" "$set_key" "$ACTIVE_PROJECT_NAME" ;;
+                2) printf "${RED}${TXT_CONFIG_SET_BAD_KEY}${NC}\n" "$set_key" "$MARS_PROJECT_SETTABLE_KEYS" >&2; exit 1 ;;
+                *) printf "${RED}${TXT_CONFIG_SET_BAD_JSON}${NC}\n" "$set_key" >&2; exit 1 ;;
+            esac
             ;;
         lang)
             change_lang "${positional[0]:-}"

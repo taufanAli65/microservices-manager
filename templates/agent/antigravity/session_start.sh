@@ -12,8 +12,9 @@ if [ -z "$PAYLOAD" ] || ! command -v jq >/dev/null 2>&1; then
     exit 0
 fi
 
-TARGET_DIR="$(printf '%s' "$PAYLOAD" | jq -r '.cwd // .workspacePaths[0] // empty' 2>/dev/null || true)"
-if [ -z "$TARGET_DIR" ]; then
+# Every workspace path gets its own context (cwd as fallback); identical contexts are emitted once.
+TARGET_DIRS="$(printf '%s' "$PAYLOAD" | jq -r '(.workspacePaths // []) + [.cwd // empty] | map(select(. != null and . != "")) | unique | .[]' 2>/dev/null || true)"
+if [ -z "$TARGET_DIRS" ]; then
     echo '{}'
     exit 0
 fi
@@ -30,7 +31,15 @@ if [ -z "$MARS_BIN" ]; then
     exit 0
 fi
 
-CTX_TEXT="$(NO_COLOR=1 "$MARS_BIN" agent context --dir "$TARGET_DIR" --format prompt 2>/dev/null || true)"
+CTX_TEXT=""
+while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    one="$(NO_COLOR=1 "$MARS_BIN" agent context --dir "$dir" --format prompt 2>/dev/null || true)"
+    [ -n "$one" ] || continue
+    case "$CTX_TEXT" in *"$one"*) continue ;; esac
+    CTX_TEXT="${CTX_TEXT:+$CTX_TEXT
+}$one"
+done <<< "$TARGET_DIRS"
 if [ -z "$CTX_TEXT" ]; then
     echo '{}'
     exit 0

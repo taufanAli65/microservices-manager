@@ -12,8 +12,8 @@ run_open() {
 
     local target_path="$ACTIVE_ROOT_DIR"
     if [ -n "$repo_target" ]; then
-        target_path="$ACTIVE_ROOT_DIR/$repo_target"
-        if [ ! -d "$target_path" ]; then
+        target_path=$(active_repo_path "$repo_target")
+        if ! active_repo_index "$repo_target" >/dev/null || [ ! -d "$target_path" ]; then
             printf "${RED}${TXT_OPEN_REPO_ERR}${NC}\n" "$repo_target" "$project_target" >&2
             exit 1
         fi

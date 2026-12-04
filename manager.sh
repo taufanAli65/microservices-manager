@@ -123,46 +123,68 @@ main() {
             require_cmd "git" || exit 1
             local target_proj=""
             local filter_repo=""
+            local filter_domain=""
             while [ $# -gt 0 ]; do
                 case "$1" in
                     -i|-I|-inventory|--project) target_proj="$2"; shift 2 ;;
                     -r|-repo|--repo) filter_repo="$2"; shift 2 ;;
+                    -domain|--domain) filter_domain="$2"; shift 2 ;;
                     *) shift ;;
                 esac
             done
-            run_list_services "$target_proj" "$filter_repo"
+            run_list_services "$target_proj" "$filter_repo" "$filter_domain"
+            ;;
+
+        __sync_one)
+            run_sync_one "$@"
             ;;
 
         -a|-all|sync)
             require_cmd "git" || exit 1
             local target_proj=""
             local filter_repo=""
+            local filter_domain=""
             local branch_override=""
+            local insight_mode=0
+            local insight_report=""
+            if [ "${1:-}" = "insight" ]; then
+                insight_mode=1
+                shift
+            fi
             while [ $# -gt 0 ]; do
                 case "$1" in
                     -i|-I|-inventory|--project) target_proj="$2"; shift 2 ;;
                     -r|-repo|--repo) filter_repo="$2"; shift 2 ;;
+                    -domain|--domain) filter_domain="$2"; shift 2 ;;
                     -b|-branch|--branch) branch_override="$2"; shift 2 ;;
-                    *) shift ;;
+                    *) [ "$insight_mode" -eq 1 ] && insight_report="$1"; shift ;;
                 esac
             done
-            run_batch_ops "update" "$filter_repo" "$target_proj" "$branch_override"
+            if [ "$insight_mode" -eq 1 ]; then
+                run_sync_insight "$target_proj" "$insight_report"
+            else
+                run_batch_ops "update" "$filter_repo" "$target_proj" "$branch_override" "$filter_domain"
+            fi
             ;;
 
         -s|-switch|switch)
             require_cmd "git" || exit 1
             local target_branch=""
             local filter_repo=""
+            local filter_domain=""
             local target_proj=""
+            local all_flag=0
             while [ $# -gt 0 ]; do
                 case "$1" in
                     -b|-branch|--branch) target_branch="$2"; shift 2 ;;
                     -r|-repo|--repo) filter_repo="$2"; shift 2 ;;
+                    -domain|--domain) filter_domain="$2"; shift 2 ;;
+                    --all) all_flag=1; shift ;;
                     -i|-I|-inventory|--project) target_proj="$2"; shift 2 ;;
                     *) shift ;;
                 esac
             done
-            run_batch_ops "switch" "$filter_repo" "$target_proj" "$target_branch"
+            run_batch_ops "switch" "$filter_repo" "$target_proj" "$target_branch" "$filter_domain" "$all_flag"
             ;;
 
         config)

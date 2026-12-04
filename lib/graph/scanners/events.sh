@@ -11,7 +11,7 @@ scan_event_relations() {
     local svc repo_path code_files raw_events sql_batch
     # Pass 1: Extract event producers & consumers from source files
     for svc in "${services[@]}"; do
-        repo_path="$root_dir/$svc"
+        repo_path=$(active_repo_path "$svc")
         [ -d "$repo_path" ] || continue
 
         code_files=$(mktemp)

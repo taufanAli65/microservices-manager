@@ -17,7 +17,7 @@ graph_show_status() {
     graph_require_db "$db" || return 1
 
     local svc_count ep_count edge_count cg_count last_scan
-    svc_count=$(sqlite3 "$db" "SELECT COUNT(*) FROM services;")
+    svc_count=$(sqlite3 "$db" "SELECT COUNT(*) FROM services WHERE role != 'external';")
     cg_count=$(sqlite3 "$db" "SELECT COUNT(*) FROM services WHERE has_codegraph = 1;")
     ep_count=$(sqlite3 "$db" "SELECT COUNT(*) FROM endpoints;")
     edge_count=$(sqlite3 "$db" "SELECT COUNT(*) FROM edges;")
@@ -46,7 +46,21 @@ graph_show_status() {
         local cg_badge="${DIM}[no-codegraph]${NC}"
         [ "$s_cg" = "1" ] && cg_badge="${GREEN}[codegraph]${NC}"
         printf "    ${CYAN}%-26s${NC} %-12s %-11s %b\n" "$s_name" "$s_lang" "($s_role)" "$cg_badge"
-    done < <(sqlite3 -separator $'\t' "$db" "SELECT name, language, role, has_codegraph FROM services ORDER BY name;")
+    done < <(sqlite3 -separator $'\t' "$db" "SELECT name, language, role, has_codegraph FROM services WHERE role != 'external' ORDER BY name;")
+
+    local unresolved
+    unresolved=$(sqlite3 -separator $'\t' "$db" \
+        "SELECT substr(target_service, 10), COUNT(*), COUNT(DISTINCT source_service) FROM edges
+         WHERE target_service LIKE 'external:%' GROUP BY target_service ORDER BY COUNT(*) DESC;")
+    if [ -n "$unresolved" ]; then
+        echo ""
+        echo -e "  ${BOLD}${TXT_GRAPH_UNRESOLVED_TITLE}${NC}"
+        local host cnt srcs
+        while IFS=$'\t' read -r host cnt srcs; do
+            printf "    ${YELLOW}%-40s${NC} %s ref(s) from %s repo(s)\n" "$host" "$cnt" "$srcs"
+        done <<< "$unresolved"
+        echo -e "  ${DIM}${TXT_GRAPH_UNRESOLVED_HINT}${NC}"
+    fi
 }
 
 graph_show_deps() {
@@ -306,18 +320,18 @@ graph_compact_summary_for_service() {
         "SELECT source_service, relation_type, COUNT(*), GROUP_CONCAT(detail, ', ')
          FROM edges WHERE target_service = '$s_e'
          GROUP BY source_service, relation_type
-         ORDER BY source_service, relation_type;")
+         ORDER BY COUNT(*) DESC, source_service LIMIT 10;")
     down=$(sqlite3 -separator '|' "$db" \
         "SELECT target_service, relation_type, COUNT(*), GROUP_CONCAT(detail, ', ')
          FROM edges WHERE source_service = '$s_e'
          GROUP BY target_service, relation_type
-         ORDER BY target_service, relation_type;")
+         ORDER BY COUNT(*) DESC, target_service LIMIT 10;")
 
     if [ -n "$up" ]; then
         echo "  Upstream callers (depend on ${service}):"
         local a b cnt details
         while IFS='|' read -r a b cnt details; do
-            [ -n "$a" ] && echo "    - ${a} --[${b} (${cnt})]--> ${service}: ${details}"
+            [ -n "$a" ] && echo "    - ${a} --[${b} (${cnt})]--> ${service}: ${details:0:120}"
         done <<< "$up"
     else
         echo "  Upstream callers: (none indexed)"
@@ -327,10 +341,41 @@ graph_compact_summary_for_service() {
         echo "  Downstream dependencies (${service} calls/uses):"
         local a b cnt details
         while IFS='|' read -r a b cnt details; do
-            [ -n "$a" ] && echo "    - ${service} --[${b} (${cnt})]--> ${a}: ${details}"
+            [ -n "$a" ] && echo "    - ${service} --[${b} (${cnt})]--> ${a}: ${details:0:120}"
         done <<< "$down"
     else
         echo "  Downstream dependencies: (none indexed)"
     fi
+    local total
+    total=$(sqlite3 "$db" "SELECT COUNT(*) FROM (SELECT 1 FROM edges WHERE source_service = '$s_e' OR target_service = '$s_e' GROUP BY source_service, target_service, relation_type);")
+    if [ "${total:-0}" -gt 20 ]; then
+        echo "  (+$((total - 20)) more; use mars_graph_deps ${service})"
+    fi
     return 0
+}
+
+# Top edges crossing the boundary of a domain (repo names one per line in $2).
+graph_compact_summary_for_domain() {
+    local project="$1" repos_file="$2"
+    local db
+    db=$(graph_db_path "$project")
+    [ -f "$db" ] || return 1
+    local rows
+    rows=$({
+        echo "CREATE TEMP TABLE d(name TEXT PRIMARY KEY);"
+        awk '{ gsub(/\047/, "\047\047"); printf "INSERT OR IGNORE INTO d VALUES (\047%s\047);\n", $0 }' "$repos_file"
+        echo ".separator |"
+        echo "SELECT source_service, relation_type, target_service, COUNT(*) FROM edges
+              WHERE (source_service IN (SELECT name FROM d)) <> (target_service IN (SELECT name FROM d))
+              GROUP BY source_service, relation_type, target_service ORDER BY COUNT(*) DESC LIMIT 10;"
+    } | sqlite3 "$db")
+    if [ -z "$rows" ]; then
+        echo "  Cross-domain edges: (none indexed)"
+        return 0
+    fi
+    echo "  Top cross-domain edges:"
+    local a b c n
+    while IFS='|' read -r a b c n; do
+        [ -n "$a" ] && echo "    - ${a} --[${b} (${n})]--> ${c}"
+    done <<< "$rows"
 }

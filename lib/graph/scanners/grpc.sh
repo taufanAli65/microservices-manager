@@ -10,7 +10,7 @@ scan_grpc_relations() {
     local svc repo_path proto_files raw_grpc sql_batch
     # Pass 1: Extract .proto service & rpc definitions
     for svc in "${services[@]}"; do
-        repo_path="$root_dir/$svc"
+        repo_path=$(active_repo_path "$svc")
         [ -d "$repo_path" ] || continue
 
         proto_files=$(mktemp)
@@ -80,7 +80,7 @@ scan_grpc_relations() {
             local client_re="(New${proto_svc}Client|${proto_svc}Client|${proto_svc}Stub|${proto_svc}BlockingStub|@GrpcClient.*${proto_svc})"
             for src in "${services[@]}"; do
                 [ "$src" = "$dst" ] && continue
-                repo_path="$root_dir/$src"
+                repo_path=$(active_repo_path "$src")
                 [ -d "$repo_path" ] || continue
 
                 local code_files match_file hit=""

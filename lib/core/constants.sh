@@ -11,6 +11,9 @@ MARS_CONFIG_FILE="$MARS_HOME/config.json"
 MARS_LEGACY_CONFIG_FILE="${MARS_LEGACY_CONFIG_FILE:-$HOME/.mars_config}"
 MARS_GRAPHS_DIR="$MARS_HOME/graphs"
 
+# Field separator for internal records: unlike tab, it is not IFS whitespace, so empty fields survive `read`.
+MARS_FS=$'\x1f'
+
 # ANSI Colors (respect NO_COLOR)
 if [ -n "${NO_COLOR:-}" ]; then
     GREEN=''

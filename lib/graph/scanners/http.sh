@@ -21,7 +21,7 @@ _http_extract_routes_for_service() {
                 if (match(s, /"\/[^"[:space:]]+"/)) {
                     return substr(s, RSTART + 1, RLENGTH - 2)
                 }
-                if (match(s, /\x27\/[^\x27[:space:]]+\x27/)) {
+                if (match(s, /\047\/[^\047[:space:]]+\047/)) {
                     return substr(s, RSTART + 1, RLENGTH - 2)
                 }
                 if (match(s, /`\/[^`[:space:]]+`/)) {
@@ -72,7 +72,7 @@ _http_extract_routes_for_service() {
         {
             echo "BEGIN TRANSACTION;"
             awk -F '\t' -v svc="$service" -v prefix="${repo_path}/" '
-                function esc(s) { gsub(/\x27/, "\x27\x27", s); return s }
+                function esc(s) { gsub(/\047/, "\047\047", s); return s }
                 {
                     fpath = $1
                     sub("^" prefix, "", fpath)
@@ -81,7 +81,7 @@ _http_extract_routes_for_service() {
                     route = $4
                     key = meth "|" route
                     if (seen[key]++) next
-                    printf "INSERT INTO endpoints(service, protocol, identifier, method, file_path, line_num) SELECT \x27%s\x27, \x27http\x27, \x27%s\x27, \x27%s\x27, \x27%s\x27, %d WHERE NOT EXISTS (SELECT 1 FROM endpoints WHERE service=\x27%s\x27 AND protocol=\x27http\x27 AND identifier=\x27%s\x27 AND method=\x27%s\x27);\n",
+                    printf "INSERT INTO endpoints(service, protocol, identifier, method, file_path, line_num) SELECT \047%s\047, \047http\047, \047%s\047, \047%s\047, \047%s\047, %d WHERE NOT EXISTS (SELECT 1 FROM endpoints WHERE service=\047%s\047 AND protocol=\047http\047 AND identifier=\047%s\047 AND method=\047%s\047);\n",
                         esc(svc), esc(route), esc(meth), esc(fpath), lnum, esc(svc), esc(route), esc(meth)
                 }
             ' "$raw_routes"
@@ -93,6 +93,17 @@ _http_extract_routes_for_service() {
     rm -f "$code_files" "$spec_files" "$raw_routes" "$sql_batch"
 }
 
+# Records "<src>\x1f<rel_file>\x1f<url>" for every absolute URL and "/<segment>/" string literal in a service.
+_http_collect_url_records() {
+    local svc="$1" repo_path="$2" files="$3"
+    tr '\n' '\0' < "$files" | xargs -0 grep -oHE "https?://[^\"'[:space:]<>\`),]+|[\"'\`]/[a-z0-9][a-z0-9-]*/" 2>/dev/null \
+        | awk -v svc="$svc" -v prefix="${repo_path}/" -v fs="$MARS_FS" '{
+            i = index($0, ":"); f = substr($0, 1, i - 1); u = substr($0, i + 1)
+            sub("^" prefix, "", f); gsub(/^["\047`]/, "", u)
+            print svc fs f fs u
+        }'
+}
+
 scan_http_relations() {
     local db="$1"
     local root_dir="$2"
@@ -101,85 +112,98 @@ scan_http_relations() {
 
     local svc repo_path
     for svc in "${services[@]}"; do
-        repo_path="$root_dir/$svc"
+        repo_path=$(active_repo_path "$svc")
         [ -d "$repo_path" ] || continue
         _http_extract_routes_for_service "$db" "$svc" "$repo_path"
     done
 
-    local routes_file
-    routes_file=$(mktemp)
+    local work routes_file
+    work=$(mktemp -d)
+    routes_file="$work/routes.tsv"
     sqlite3 -separator $'\t' "$db" "SELECT DISTINCT service, identifier, method FROM endpoints WHERE protocol = 'http' AND length(identifier) >= 4;" > "$routes_file"
+    # base route (path params stripped) -> owner; only routes long enough to be distinctive
+    awk -F'\t' '{ b = $2; gsub(/\/[:{][^\/]+/, "", b); sub(/\/+$/, "", b); if (length(b) >= 5) print b "\t" $1 "\t" $3 "\t" $2 }' "$routes_file" > "$work/route_index.tsv"
+    # A route only counts when the literal ends there: "/user" must not match "/users" or "/userId".
+    cut -f1 "$work/route_index.tsv" | sort -u \
+        | sed 's/[][\.*^$+?(){}|]/\\&/g' | awk '{ print $0 "([\"\047`/?#]|$)" }' > "$work/route_patterns.txt"
 
-    local target_svc norm_under norm_upper match_file rel_file
+    local rules_json repos_json
+    rules_json=$(project_url_rules_json)
+    repos_json=$(graph_target_services "${services[@]}" | jq -R . | jq -s -c .)
+
+    # Heuristic (no url_rules): one combined alternation instead of one grep per service x target.
+    local target alt=""
+    if [ -z "$rules_json" ]; then
+        graph_target_services "${services[@]}" > "$work/targets.txt"
+        while IFS= read -r target; do
+            local up
+            up=$(printf '%s' "$target" | tr '-' '_' | tr '[:lower:]' '[:upper:]')
+            alt="${alt:+$alt|}https?://[a-zA-Z0-9._-]*${target}|${up}_(URL|HOST|API|BASE_URL|ENDPOINT)|@FeignClient[^)]*${target}|${target}:[0-9]{2,5}"
+        done < "$work/targets.txt"
+    fi
+
+    : > "$work/url_records"
+    : > "$work/edges.sql"
     for svc in "${services[@]}"; do
-        repo_path="$root_dir/$svc"
+        repo_path=$(active_repo_path "$svc")
         [ -d "$repo_path" ] || continue
 
-        local svc_files
-        svc_files=$(mktemp)
-        list_service_source_files "$repo_path" > "$svc_files"
+        # Test code is not a runtime dependency.
+        list_service_source_files "$repo_path" \
+            | grep -Ev '/(src/test|test|tests|__tests__|__mocks__)/|\.(spec|test)\.[a-z]+$|Tests?\.(java|kt)$' > "$work/files" || true
+        [ -s "$work/files" ] || continue
+        grep -Ev '/(package\.json|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|go\.mod|go\.sum|pom\.xml|composer\.json|composer\.lock)$' "$work/files" > "$work/url_files" || true
 
-        if [ ! -s "$svc_files" ]; then
-            rm -f "$svc_files"
-            continue
+        # (a) Outbound service URLs
+        if [ -s "$work/url_files" ]; then
+            if [ -n "$rules_json" ]; then
+                _http_collect_url_records "$svc" "$repo_path" "$work/url_files" >> "$work/url_records"
+            elif [ -n "$alt" ]; then
+                tr '\n' '\0' < "$work/url_files" | xargs -0 grep -oHE "$alt" 2>/dev/null \
+                    | awk -v svc="$svc" -v prefix="${repo_path}/" '
+                        NR == FNR { t[$0] = 1; u = $0; gsub(/-/, "_", u); up[$0] = toupper(u); next }
+                        { i = index($0, ":"); f = substr($0, 1, i - 1); m = substr($0, i + 1); sub("^" prefix, "", f)
+                          for (k in t) if (k != svc && !(k in done) && (index(m, k) || index(m, up[k] "_"))) {
+                              done[k] = 1
+                              gsub(/\047/, "\047\047", f)
+                              printf "INSERT OR REPLACE INTO edges(source_service, target_service, relation_type, detail, source_file, confidence, origin) VALUES (\047%s\047, \047%s\047, \047http_call\047, \047service-url:%s\047, \047%s\047, \047high\047, \047auto\047);\n", svc, k, k, f
+                          } }' "$work/targets.txt" - >> "$work/edges.sql"
+            fi
         fi
-
-        # (a) Outbound service URL / host / env var / FeignClient references
-        local url_scan_files
-        url_scan_files=$(mktemp)
-        grep -Ev '/(package\.json|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|go\.mod|go\.sum|pom\.xml|composer\.json|composer\.lock)$' "$svc_files" > "$url_scan_files" || true
-
-        if [ -s "$url_scan_files" ]; then
-            for target_svc in "${services[@]}"; do
-                [ "$svc" = "$target_svc" ] && continue
-                norm_under=$(printf '%s' "$target_svc" | tr '-' '_')
-                norm_upper=$(printf '%s' "$norm_under" | tr '[:lower:]' '[:upper:]')
-
-                local pattern="(https?://[a-zA-Z0-9._-]*${target_svc}|${norm_upper}_(URL|HOST|API|BASE_URL|ENDPOINT)|@FeignClient[^)]*${target_svc}|${target_svc}:[0-9]{2,5})"
-                local hit=""
-                hit=$(tr '\n' '\0' < "$url_scan_files" | xargs -0 grep -E -l "$pattern" 2>/dev/null | head -n 1 || true)
-
-                if [ -n "$hit" ]; then
-                    rel_file=$(rel_path_from_repo "$repo_path" "$hit")
-                    graph_db_upsert_edge "$db" "$svc" "$target_svc" "http_call" "service-url:${target_svc}" "$rel_file" "high" "auto"
-                fi
-            done
-        fi
-        rm -f "$url_scan_files"
 
         # (b) Outbound HTTP client calls referencing routes exposed by sibling services
-        if [ -s "$routes_file" ]; then
-            local client_candidates client_files
-            client_candidates=$(mktemp)
-            client_files=$(mktemp)
-            grep -E '\.(ts|tsx|js|jsx|mjs|cjs|go|py|java|kt|php|rs)$' "$svc_files" > "$client_candidates" || true
-            if [ -s "$client_candidates" ]; then
-                tr '\n' '\0' < "$client_candidates" | xargs -0 grep -E -l "(axios|fetch\(|http\.(Get|Post|Put|Delete|NewRequest|Client|Do)|requests\.(get|post|put|delete)|httpx\.|RestTemplate|WebClient|FeignClient|Http::|Guzzle|got\(|superagent|ky\(|client\.(Get|Post|Put|Delete|Do|get|post|put|delete))" 2>/dev/null > "$client_files" || true
-            fi
-            rm -f "$client_candidates"
-
-            if [ -s "$client_files" ]; then
-                local owner_svc route_path route_method base_route
-                while IFS=$'\t' read -r owner_svc route_path route_method; do
-                    [ -z "$owner_svc" ] && continue
-                    [ "$owner_svc" = "$svc" ] && continue
-                    base_route=$(printf '%s' "$route_path" | sed -E 's#/[:{][^/]+##g')
-                    [ "${#base_route}" -lt 5 ] && continue
-
-                    local route_hit=""
-                    route_hit=$(tr '\n' '\0' < "$client_files" | xargs -0 grep -F -l "$base_route" 2>/dev/null | head -n 1 || true)
-
-                    if [ -n "$route_hit" ]; then
-                        rel_file=$(rel_path_from_repo "$repo_path" "$route_hit")
-                        graph_db_upsert_edge "$db" "$svc" "$owner_svc" "http_call" "${route_method:-HTTP} ${route_path}" "$rel_file" "high" "auto"
-                    fi
-                done < "$routes_file"
-            fi
-            rm -f "$client_files"
+        if [ -s "$work/route_patterns.txt" ]; then
+            grep -E '\.(ts|tsx|js|jsx|mjs|cjs|go|py|java|kt|php|rs)$' "$work/files" > "$work/code_files" || true
+            [ -s "$work/code_files" ] || continue
+            tr '\n' '\0' < "$work/code_files" | xargs -0 grep -E -l "(axios|fetch\(|http\.(Get|Post|Put|Delete|NewRequest|Client|Do)|requests\.(get|post|put|delete)|httpx\.|RestTemplate|WebClient|FeignClient|Http::|Guzzle|got\(|superagent|ky\(|client\.(Get|Post|Put|Delete|Do|get|post|put|delete)|HttpClient|this\.http\.)" 2>/dev/null > "$work/client_files" || true
+            [ -s "$work/client_files" ] || continue
+            tr '\n' '\0' < "$work/client_files" | xargs -0 grep -oHE -f "$work/route_patterns.txt" 2>/dev/null \
+                | awk -F'\t' -v svc="$svc" -v prefix="${repo_path}/" '
+                    NR == FNR { owners[$1] = owners[$1] $2 "\t" $3 "\t" $4 "\n"; next }
+                    { i = index($0, ":"); f = substr($0, 1, i - 1); b = substr($0, i + 1); sub("^" prefix, "", f)
+                      sub("[\"\047`/?#]$", "", b)
+                      if (!(b in owners) || (b in seen)) next
+                      seen[b] = 1
+                      n = split(owners[b], rows, "\n")
+                      # Skip routes exposed by more than one other service: the caller cannot be attributed.
+                      delete other
+                      no = 0
+                      for (r = 1; r <= n; r++) { if (rows[r] == "") continue; split(rows[r], c, "\t"); if (c[1] != svc && !(c[1] in other)) { other[c[1]] = 1; no++ } }
+                      if (no != 1) next
+                      for (r = 1; r <= n; r++) {
+                          if (rows[r] == "") continue
+                          split(rows[r], c, "\t")
+                          if (c[1] == svc) continue
+                          meth = (c[2] == "" ? "HTTP" : c[2]); d = meth " " c[3]
+                          gsub(/\047/, "\047\047", d); gsub(/\047/, "\047\047", f)
+                          printf "INSERT OR REPLACE INTO edges(source_service, target_service, relation_type, detail, source_file, confidence, origin) VALUES (\047%s\047, \047%s\047, \047http_call\047, \047%s\047, \047%s\047, \047high\047, \047auto\047);\n", svc, c[1], d, f
+                      } }' "$work/route_index.tsv" - >> "$work/edges.sql"
         fi
-
-        rm -f "$svc_files"
     done
 
-    rm -f "$routes_file"
+    if [ -s "$work/url_records" ]; then
+        sort -u "$work/url_records" | resolve_url_records_to_sql "$rules_json" "$repos_json" "http_call" >> "$work/edges.sql"
+    fi
+    graph_db_apply_sql_file "$db" "$work/edges.sql"
+    rm -rf "$work"
 }

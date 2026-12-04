@@ -7,8 +7,14 @@ reset_context() {
     ACTIVE_BRANCH_MODE="auto"
     ACTIVE_DEFAULT_BRANCH="main"
     ACTIVE_CONVENTION_DIR=""
+    ACTIVE_CONVENTION_ABS=""
     ACTIVE_CURRENT_REPO=""
+    ACTIVE_CURRENT_DOMAIN=""
     ACTIVE_REPOS=()
+    ACTIVE_REPO_PATHS=()
+    ACTIVE_REPO_DOMAINS=()
+    ACTIVE_REPO_BRANCHES=()
+    ACTIVE_REPO_STACKS=()
 }
 
 # Load context explicitly by project name
@@ -27,28 +33,101 @@ load_project_context() {
     ACTIVE_DEFAULT_BRANCH=$(jq -r --arg p "$project_name" '.projects[$p].default_branch // "main"' "$MARS_CONFIG_FILE")
     ACTIVE_CONVENTION_DIR=$(jq -r --arg p "$project_name" '.projects[$p].convention_dir // empty' "$MARS_CONFIG_FILE")
 
-    local r
-    while IFS= read -r r; do
-        [ -n "$r" ] && ACTIVE_REPOS+=("$r")
-    done < <(jq -r --arg p "$project_name" '.projects[$p].repos | keys[]' "$MARS_CONFIG_FILE" 2>/dev/null)
+    ACTIVE_CONVENTION_ABS=$(resolve_convention_path "$ACTIVE_ROOT_DIR" "$ACTIVE_CONVENTION_DIR")
 
-    # Identify active repo if probe_dir is inside ACTIVE_ROOT_DIR/<repo>
+    # One jq pass for all repos; effective branch mirrors resolve_target_branch minus live git detection.
+    local r p d b s
+    while IFS="$MARS_FS" read -r r p d b s; do
+        [ -n "$r" ] || continue
+        ACTIVE_REPOS+=("$r")
+        ACTIVE_REPO_PATHS+=("$p")
+        ACTIVE_REPO_DOMAINS+=("$d")
+        ACTIVE_REPO_BRANCHES+=("$b")
+        ACTIVE_REPO_STACKS+=("$s")
+    done < <(jq -r --arg p "$project_name" '
+        .projects[$p] as $proj
+        | ($proj.repos // {}) | to_entries | sort_by(.key)[]
+        | [ .key,
+            (.value.path // .key),
+            (.value.domain // ""),
+            (.value.branch_override
+                // (if ($proj.branch_mode // "auto") == "fixed" then ($proj.default_branch // "main") else null end)
+                // .value.branch // "main"),
+            (.value.stack // "") ]
+        | join("\u001f")' "$MARS_CONFIG_FILE" 2>/dev/null)
+
     if [ -n "$probe_dir" ]; then
-        local norm_probe norm_root rel first_seg
+        local norm_probe norm_root rel i best_len=0
         norm_probe=$(abs_dir "$probe_dir")
         norm_root=$(abs_dir "$ACTIVE_ROOT_DIR")
         if [[ "$norm_probe" == "$norm_root"/* ]]; then
             rel="${norm_probe#"$norm_root"/}"
-            first_seg="${rel%%/*}"
-            for r in "${ACTIVE_REPOS[@]}"; do
-                if [ "$r" = "$first_seg" ]; then
-                    ACTIVE_CURRENT_REPO="$r"
-                    break
+            i=0
+            while [ "$i" -lt "${#ACTIVE_REPOS[@]}" ]; do
+                p="${ACTIVE_REPO_PATHS[$i]}"
+                if [[ "$rel" == "$p" || "$rel" == "$p"/* ]] && [ "${#p}" -gt "$best_len" ]; then
+                    best_len=${#p}
+                    ACTIVE_CURRENT_REPO="${ACTIVE_REPOS[$i]}"
+                    ACTIVE_CURRENT_DOMAIN="${ACTIVE_REPO_DOMAINS[$i]}"
                 fi
+                i=$((i + 1))
             done
+            if [ -z "$ACTIVE_CURRENT_REPO" ]; then
+                for d in "${ACTIVE_REPO_DOMAINS[@]}"; do
+                    if [ -n "$d" ] && [ "$rel" = "$d" ]; then
+                        ACTIVE_CURRENT_DOMAIN="$d"
+                        break
+                    fi
+                done
+            fi
         fi
     fi
 
+    return 0
+}
+
+# Index of a repo in ACTIVE_REPOS, or empty when unknown.
+active_repo_index() {
+    local i=0
+    while [ "$i" -lt "${#ACTIVE_REPOS[@]}" ]; do
+        if [ "${ACTIVE_REPOS[$i]}" = "$1" ]; then
+            echo "$i"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+active_repo_path() {
+    local i
+    i=$(active_repo_index "$1") || { printf '%s/%s\n' "$ACTIVE_ROOT_DIR" "$1"; return 0; }
+    printf '%s/%s\n' "$ACTIVE_ROOT_DIR" "${ACTIVE_REPO_PATHS[$i]}"
+}
+
+active_repo_domain() {
+    local i
+    i=$(active_repo_index "$1") || return 0
+    printf '%s\n' "${ACTIVE_REPO_DOMAINS[$i]}"
+}
+
+active_repo_branch() {
+    local i
+    i=$(active_repo_index "$1") || { echo "main"; return 0; }
+    printf '%s\n' "${ACTIVE_REPO_BRANCHES[$i]}"
+}
+
+active_repo_stack() {
+    local i
+    i=$(active_repo_index "$1") || return 0
+    printf '%s\n' "${ACTIVE_REPO_STACKS[$i]}"
+}
+
+# True when repo passes the optional repo and domain filters.
+repo_matches_filters() {
+    local repo="$1" filter_repo="${2:-}" filter_domain="${3:-}"
+    [ -z "$filter_repo" ] || [ "$repo" = "$filter_repo" ] || return 1
+    [ -z "$filter_domain" ] || [ "$(active_repo_domain "$repo")" = "$filter_domain" ] || return 1
     return 0
 }
 

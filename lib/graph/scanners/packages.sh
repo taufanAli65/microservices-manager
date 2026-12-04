@@ -44,6 +44,17 @@ _pkg_extract_owned() {
         fi
     fi
 
+    # Gradle: settings.gradle(.kts) rootProject.name, matched by consumers like Maven artifacts
+    local settings_file gradle_name
+    for settings_file in "$repo_path/settings.gradle.kts" "$repo_path/settings.gradle"; do
+        [ -f "$settings_file" ] || continue
+        gradle_name=$(awk -F'["\047]' '/rootProject\.name/ { print $2; exit }' "$settings_file" 2>/dev/null || true)
+        if [ -n "$gradle_name" ] && [ ! -f "$repo_path/pom.xml" ]; then
+            graph_db_insert_endpoint "$db" "$svc" "package" "$gradle_name" "maven" "$(basename "$settings_file")" 1
+        fi
+        break
+    done
+
     # Python: pyproject.toml -> name = "..."
     if [ -f "$repo_path/pyproject.toml" ]; then
         local py_pkg
@@ -79,68 +90,73 @@ scan_package_relations() {
     local svc repo_path
     # Pass 1: Record owned packages per service
     for svc in "${services[@]}"; do
-        repo_path="$root_dir/$svc"
+        repo_path=$(active_repo_path "$svc")
         [ -d "$repo_path" ] || continue
         _pkg_extract_owned "$db" "$svc" "$repo_path"
     done
 
-    # Pass 2: Match dependencies declared in sibling repos against owned packages
-    local pkgs_file
-    pkgs_file=$(mktemp)
-    sqlite3 -separator $'\t' "$db" "SELECT DISTINCT service, identifier, method FROM endpoints WHERE protocol = 'package';" > "$pkgs_file"
+    # Pass 2: one declared-dependency extraction per repo, joined against owned packages in awk
+    local work
+    work=$(mktemp -d)
+    sqlite3 -separator $'\t' "$db" "SELECT DISTINCT service, identifier, method FROM endpoints WHERE protocol = 'package';" > "$work/owned.tsv"
+    if [ ! -s "$work/owned.tsv" ]; then
+        rm -rf "$work"
+        return 0
+    fi
+    awk -F'\t' '$3 == "maven" { print $2 }' "$work/owned.tsv" | sort -u > "$work/maven_names"
+    awk -F'\t' '$3 == "go" { print $2 }' "$work/owned.tsv" | sort -u > "$work/go_names"
 
-    local owner_svc pkg_name pkg_eco
-    while IFS=$'\t' read -r owner_svc pkg_name pkg_eco; do
-        [ -z "$owner_svc" ] || [ -z "$pkg_name" ] && continue
+    : > "$work/declared.tsv"
+    local f
+    for svc in "${services[@]}"; do
+        repo_path=$(active_repo_path "$svc")
+        [ -d "$repo_path" ] || continue
+        if [ -f "$repo_path/package.json" ]; then
+            jq -r '(.dependencies // {}) + (.devDependencies // {}) + (.peerDependencies // {}) | keys[]' "$repo_path/package.json" 2>/dev/null \
+                | awk -v s="$svc" '{ print s "\tnpm\t" $0 "\tpackage.json" }' >> "$work/declared.tsv"
+        fi
+        if [ -f "$repo_path/pom.xml" ]; then
+            grep -o '<artifactId>[^<]*</artifactId>' "$repo_path/pom.xml" 2>/dev/null | sed 's#</*artifactId>##g' \
+                | awk -v s="$svc" '{ print s "\tmaven\t" $0 "\tpom.xml" }' >> "$work/declared.tsv"
+        fi
+        if [ -s "$work/maven_names" ]; then
+            for f in build.gradle build.gradle.kts; do
+                [ -f "$repo_path/$f" ] || continue
+                grep -oF -f "$work/maven_names" "$repo_path/$f" 2>/dev/null | sort -u \
+                    | awk -v s="$svc" -v f="$f" '{ print s "\tmaven\t" $0 "\t" f }' >> "$work/declared.tsv"
+            done
+        fi
+        if [ -s "$work/go_names" ] && [ -f "$repo_path/go.mod" ]; then
+            grep -oF -f "$work/go_names" "$repo_path/go.mod" 2>/dev/null | sort -u \
+                | awk -v s="$svc" '{ print s "\tgo\t" $0 "\tgo.mod" }' >> "$work/declared.tsv"
+        fi
+        if [ -f "$repo_path/requirements.txt" ] || [ -f "$repo_path/pyproject.toml" ] || [ -f "$repo_path/composer.json" ]; then
+            local owner_svc pkg_name pkg_eco
+            while IFS=$'\t' read -r owner_svc pkg_name pkg_eco; do
+                case "$pkg_eco" in
+                    python)
+                        if { [ -f "$repo_path/requirements.txt" ] && grep -E -q "^${pkg_name}([[:space:]=<>!~]|$)" "$repo_path/requirements.txt"; } \
+                            || { [ -f "$repo_path/pyproject.toml" ] && grep -F -q "$pkg_name" "$repo_path/pyproject.toml"; }; then
+                            printf '%s\tpython\t%s\trequirements\n' "$svc" "$pkg_name" >> "$work/declared.tsv"
+                        fi ;;
+                    composer)
+                        if [ -f "$repo_path/composer.json" ] && jq -e --arg p "$pkg_name" '(.require[$p] // ."require-dev"[$p]) != null' "$repo_path/composer.json" >/dev/null 2>&1; then
+                            printf '%s\tcomposer\t%s\tcomposer.json\n' "$svc" "$pkg_name" >> "$work/declared.tsv"
+                        fi ;;
+                esac
+            done < "$work/owned.tsv"
+        fi
+    done
 
-        for svc in "${services[@]}"; do
-            [ "$svc" = "$owner_svc" ] && continue
-            repo_path="$root_dir/$svc"
-            [ -d "$repo_path" ] || continue
-
-            local found_manifest=""
-            case "$pkg_eco" in
-                npm)
-                    if [ -f "$repo_path/package.json" ]; then
-                        if jq -e --arg p "$pkg_name" '(.dependencies[$p] // .devDependencies[$p] // .peerDependencies[$p]) != null' "$repo_path/package.json" >/dev/null 2>&1; then
-                            found_manifest="package.json"
-                        fi
-                    fi
-                    ;;
-                go)
-                    if [ -f "$repo_path/go.mod" ] && grep -F -q "$pkg_name" "$repo_path/go.mod" 2>/dev/null; then
-                        found_manifest="go.mod"
-                    fi
-                    ;;
-                maven)
-                    if [ -f "$repo_path/pom.xml" ] && grep -F -q "<artifactId>${pkg_name}</artifactId>" "$repo_path/pom.xml" 2>/dev/null; then
-                        found_manifest="pom.xml"
-                    elif [ -f "$repo_path/build.gradle" ] && grep -F -q "$pkg_name" "$repo_path/build.gradle" 2>/dev/null; then
-                        found_manifest="build.gradle"
-                    elif [ -f "$repo_path/build.gradle.kts" ] && grep -F -q "$pkg_name" "$repo_path/build.gradle.kts" 2>/dev/null; then
-                        found_manifest="build.gradle.kts"
-                    fi
-                    ;;
-                python)
-                    if [ -f "$repo_path/requirements.txt" ] && grep -E -q "^${pkg_name}([[:space:]=<>!~]|$)" "$repo_path/requirements.txt" 2>/dev/null; then
-                        found_manifest="requirements.txt"
-                    elif [ -f "$repo_path/pyproject.toml" ] && grep -F -q "$pkg_name" "$repo_path/pyproject.toml" 2>/dev/null; then
-                        found_manifest="pyproject.toml"
-                    fi
-                    ;;
-                composer)
-                    if [ -f "$repo_path/composer.json" ]; then
-                        if jq -e --arg p "$pkg_name" '(.require[$p] // ."require-dev"[$p]) != null' "$repo_path/composer.json" >/dev/null 2>&1; then
-                            found_manifest="composer.json"
-                        fi
-                    fi
-                    ;;
-            esac
-
-            if [ -n "$found_manifest" ]; then
-                graph_db_upsert_edge "$db" "$svc" "$owner_svc" "package_dep" "pkg:${pkg_name}" "$found_manifest" "high" "auto"
-            fi
-        done
-    done < "$pkgs_file"
-    rm -f "$pkgs_file"
+    awk -F'\t' '
+        function esc(s) { gsub(/\047/, "\047\047", s); return s }
+        NR == FNR { owner[$3 "|" $2] = owner[$3 "|" $2] $1 "\n"; next }
+        { key = $2 "|" $3; if (!(key in owner)) next
+          n = split(owner[key], os, "\n")
+          for (i = 1; i <= n; i++) {
+              if (os[i] == "" || os[i] == $1 || seen[$1 "|" os[i] "|" $3]++) continue
+              printf "INSERT OR REPLACE INTO edges(source_service, target_service, relation_type, detail, source_file, confidence, origin) VALUES (\047%s\047, \047%s\047, \047package_dep\047, \047pkg:%s\047, \047%s\047, \047high\047, \047auto\047);\n", esc($1), esc(os[i]), esc($3), esc($4)
+          } }' "$work/owned.tsv" "$work/declared.tsv" > "$work/edges.sql"
+    graph_db_apply_sql_file "$db" "$work/edges.sql"
+    rm -rf "$work"
 }

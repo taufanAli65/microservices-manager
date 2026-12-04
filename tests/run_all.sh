@@ -26,7 +26,9 @@ TOTAL_FAILURES=0
 for suite in \
     "$SCRIPT_DIR/test_config_and_branch.sh" \
     "$SCRIPT_DIR/test_graph.sh" \
-    "$SCRIPT_DIR/test_agent.sh"; do
+    "$SCRIPT_DIR/test_agent.sh" \
+    "$SCRIPT_DIR/test_nested_and_sync.sh" \
+    "$SCRIPT_DIR/test_url_rules.sh"; do
     if ! bash "$suite"; then
         TOTAL_FAILURES=$((TOTAL_FAILURES + 1))
     fi

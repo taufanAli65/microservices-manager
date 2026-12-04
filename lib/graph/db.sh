@@ -28,6 +28,20 @@ graph_db_reset_scan_data() {
     sqlite3 "$db_path" "PRAGMA foreign_keys = ON; DELETE FROM endpoints; DELETE FROM edges; DELETE FROM services;"
 }
 
+# Delete scan data owned by the repos listed (one per line) in scope_file; keeps everything else.
+graph_db_reset_scope_data() {
+    local db_path="$1" scope_file="$2"
+    [ -s "$scope_file" ] || return 0
+    {
+        echo "PRAGMA foreign_keys = ON; BEGIN TRANSACTION; CREATE TEMP TABLE scope(name TEXT PRIMARY KEY);"
+        awk '{ gsub(/\047/, "\047\047"); printf "INSERT OR IGNORE INTO scope VALUES (\047%s\047);\n", $0 }' "$scope_file"
+        echo "DELETE FROM endpoints WHERE service IN (SELECT name FROM scope);"
+        echo "DELETE FROM edges WHERE origin = 'auto' AND source_service IN (SELECT name FROM scope);"
+        echo "DELETE FROM services WHERE name IN (SELECT name FROM scope);"
+        echo "COMMIT;"
+    } | sqlite3 "$db_path"
+}
+
 graph_db_set_meta() {
     local db_path="$1"
     local key="$2"

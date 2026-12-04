@@ -7,26 +7,45 @@ agent_generate_context_json() {
         return 1
     fi
 
-    local conv_abs=""
-    if [ -n "$ACTIVE_CONVENTION_DIR" ]; then
-        conv_abs="$ACTIVE_ROOT_DIR/$ACTIVE_CONVENTION_DIR"
-    fi
+    local conv_abs="$ACTIVE_CONVENTION_ABS"
+    local cur_repo_path=""
+    [ -n "$ACTIVE_CURRENT_REPO" ] && cur_repo_path=$(active_repo_path "$ACTIVE_CURRENT_REPO")
 
     local repo_lang="unknown"
-    if [ -n "$ACTIVE_CURRENT_REPO" ] && [ -d "$ACTIVE_ROOT_DIR/$ACTIVE_CURRENT_REPO" ]; then
+    if [ -n "$cur_repo_path" ] && [ -d "$cur_repo_path" ]; then
         if type detect_service_language >/dev/null 2>&1; then
-            repo_lang=$(detect_service_language "$ACTIVE_ROOT_DIR/$ACTIVE_CURRENT_REPO")
+            repo_lang=$(detect_service_language "$cur_repo_path")
         fi
     fi
 
-    local conv_json
-    conv_json=$(discover_convention_assets_json "$conv_abs" "$repo_lang")
+    local cur_stack=""
+    [ -n "$ACTIVE_CURRENT_REPO" ] && cur_stack=$(active_repo_stack "$ACTIVE_CURRENT_REPO")
 
-    local repos_json="[]"
-    local r
-    for r in "${ACTIVE_REPOS[@]}"; do
-        repos_json=$(printf '%s' "$repos_json" | jq --arg r "$r" '. + [$r]')
-    done
+    # With stack_conventions configured, point at the stack's folders instead of enumerating every file.
+    local stack_map conv_json
+    stack_map=$(jq -c --arg p "$ACTIVE_PROJECT_NAME" '.projects[$p].stack_conventions // empty' "$MARS_CONFIG_FILE" 2>/dev/null)
+    if [ -n "$stack_map" ] && [ -n "$conv_abs" ]; then
+        conv_json=$(jq -n --arg path "$conv_abs" --arg stack "$cur_stack" --argjson map "$stack_map" '
+            $path as $root
+            | { path: $root, exists: true, mode: "stack", stack: $stack,
+                index: ($root + "/README.md"),
+                folders: ((($map[$stack] // []) + ["process", "security"]) | unique | map($root + "/" + . + "/")) }')
+        [ -d "$conv_abs" ] || conv_json=$(printf '%s' "$conv_json" | jq '.exists = false')
+    else
+        conv_json=$(discover_convention_assets_json "$conv_abs" "$repo_lang")
+    fi
+
+    local domain_repos_json="[]" di=0
+    if [ -n "$ACTIVE_CURRENT_DOMAIN" ]; then
+        domain_repos_json=$(while [ "$di" -lt "${#ACTIVE_REPOS[@]}" ]; do
+            [ "${ACTIVE_REPO_DOMAINS[$di]}" = "$ACTIVE_CURRENT_DOMAIN" ] && echo "${ACTIVE_REPOS[$di]}"
+            di=$((di + 1))
+        done | jq -R . | jq -s -c .)
+    fi
+
+    local repos_json domains_json
+    repos_json=$(printf '%s\n' "${ACTIVE_REPOS[@]+"${ACTIVE_REPOS[@]}"}" | jq -R 'select(length > 0)' | jq -s -c .)
+    domains_json=$(printf '%s\n' "${ACTIVE_REPO_DOMAINS[@]+"${ACTIVE_REPO_DOMAINS[@]}"}" | jq -R 'select(length > 0)' | jq -s -c 'group_by(.) | map({name: .[0], repos: length})')
 
     local graph_db has_graph=false deps_json="null"
     if type graph_db_path >/dev/null 2>&1; then
@@ -40,7 +59,7 @@ agent_generate_context_json() {
     fi
 
     local has_codegraph=false
-    if [ -n "$ACTIVE_CURRENT_REPO" ] && [ -d "$ACTIVE_ROOT_DIR/$ACTIVE_CURRENT_REPO/.codegraph" ]; then
+    if [ -n "$cur_repo_path" ] && [ -d "$cur_repo_path/.codegraph" ]; then
         has_codegraph=true
     elif [ -z "$ACTIVE_CURRENT_REPO" ] && [ -d "$ACTIVE_ROOT_DIR/.codegraph" ]; then
         has_codegraph=true
@@ -50,6 +69,10 @@ agent_generate_context_json() {
         --arg project "$ACTIVE_PROJECT_NAME" \
         --arg root "$ACTIVE_ROOT_DIR" \
         --arg current_repo "$ACTIVE_CURRENT_REPO" \
+        --arg current_domain "$ACTIVE_CURRENT_DOMAIN" \
+        --arg current_stack "$cur_stack" \
+        --argjson domains "$domains_json" \
+        --argjson domain_repos "$domain_repos_json" \
         --arg branch_mode "$ACTIVE_BRANCH_MODE" \
         --arg default_branch "$ACTIVE_DEFAULT_BRANCH" \
         --arg convention_dir "$ACTIVE_CONVENTION_DIR" \
@@ -63,6 +86,10 @@ agent_generate_context_json() {
             project: $project,
             root: $root,
             current_repo: $current_repo,
+            current_domain: $current_domain,
+            current_stack: $current_stack,
+            domains: $domains,
+            domain_repos: $domain_repos,
             branch_mode: $branch_mode,
             default_branch: $default_branch,
             convention_dir: $convention_dir,
@@ -76,7 +103,20 @@ agent_generate_context_json() {
         }'
 }
 
+# Emit the prompt capped at MARS_CONTEXT_MAX_LINES (SessionStart injects it into every session).
 agent_generate_context_prompt() {
+    local body max="${MARS_CONTEXT_MAX_LINES:-60}"
+    body=$(_agent_context_prompt_body "$@") || return 1
+    if [ "$(printf '%s\n' "$body" | wc -l | tr -d ' ')" -le "$max" ]; then
+        printf '%s\n' "$body"
+        return 0
+    fi
+    printf '%s\n' "$body" | head -n $((max - 2))
+    echo "  ... (truncated; query more with mars_graph_deps / mars_graph_query or 'mars agent context')"
+    echo "[/MARS_CONTEXT]"
+}
+
+_agent_context_prompt_body() {
     local target_dir="${1:-$(pwd)}"
     local ctx_json
     ctx_json=$(agent_generate_context_json "$target_dir") || return 1
@@ -111,9 +151,27 @@ agent_generate_context_prompt() {
         echo "- Intra-Service CodeGraph: not indexed (use grep/read_file; run 'mars graph init' to index)"
     fi
     echo "- Branch Strategy: ${bmode} (project default: ${dbranch})"
-    echo "- Sibling Repos: ${repos_csv}"
+    local cur_domain domain_count
+    cur_domain=$(printf '%s' "$ctx_json" | jq -r '.current_domain // ""')
+    domain_count=$(printf '%s' "$ctx_json" | jq '.domains | length')
+    if [ "$domain_count" -eq 0 ]; then
+        echo "- Sibling Repos: ${repos_csv}"
+    elif [ -n "$cur_repo" ]; then
+        echo "- Domain: ${cur_domain:-none} | Stack: $(printf '%s' "$ctx_json" | jq -r '.current_stack // ""')"
+    elif [ -n "$cur_domain" ]; then
+        echo "- Active Domain: ${cur_domain}"
+        echo "- Repos in domain: $(printf '%s' "$ctx_json" | jq -r '.domain_repos | join(", ")')"
+    else
+        echo "- Domains ($(printf '%s' "$ctx_json" | jq '.repos | length') repos): $(printf '%s' "$ctx_json" | jq -r '.domains | map("\(.name) (\(.repos))") | join(", ")')"
+    fi
 
-    if [ "$conv_exists" = "true" ]; then
+    if [ "$conv_exists" = "true" ] && [ "$(printf '%s' "$ctx_json" | jq -r '.convention.mode // ""')" = "stack" ]; then
+        echo ""
+        echo "### Project Conventions (${conv_path})"
+        echo "When designing or editing code, read the index, then the folders for this stack:"
+        echo "  - [Index] $(printf '%s' "$ctx_json" | jq -r '.convention.index')"
+        printf '%s' "$ctx_json" | jq -r '.convention.folders[] | "  - [Folder] \(.)"'
+    elif [ "$conv_exists" = "true" ]; then
         echo ""
         echo "### Project Conventions & Skills (${conv_dir})"
         echo "Convention Root: ${conv_path}"
@@ -144,13 +202,19 @@ agent_generate_context_prompt() {
     elif [ -n "$conv_dir" ]; then
         echo ""
         echo "### Project Convention Folder"
-        echo "- Configured convention_dir '${conv_dir}' not found at ${root}/${conv_dir}."
+        echo "- Configured convention_dir '${conv_dir}' not found at $(resolve_convention_path "$root" "$conv_dir")."
     fi
 
     echo ""
     echo "### Cross-Service Knowledge Graph"
     if [ "$has_graph" = "true" ] && [ -n "$cur_repo" ] && type graph_compact_summary_for_service >/dev/null 2>&1; then
         graph_compact_summary_for_service "$project" "$cur_repo" || true
+    elif [ "$has_graph" = "true" ] && [ -n "$cur_domain" ]; then
+        local dom_file
+        dom_file=$(mktemp)
+        printf '%s' "$ctx_json" | jq -r '.domain_repos[]' > "$dom_file"
+        graph_compact_summary_for_domain "$project" "$dom_file" || true
+        rm -f "$dom_file"
     elif [ "$has_graph" = "true" ]; then
         echo "  Graph initialized. Query with: mars graph status | mars graph query <keyword>"
     else

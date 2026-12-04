@@ -133,21 +133,64 @@ config_save_project() {
     local convention_dir="$5"
     local repos_json="$6"
 
+    # Merge so project-level keys set via `mars config set` survive init/rescan.
     config_jq_update \
-        '.projects[$name] = {
+        '.projects[$name] = ((.projects[$name] // {}) + {
             "name": $name,
             "root": $root,
             "branch_mode": $bmode,
             "default_branch": $dbranch,
             "convention_dir": $conv,
             "repos": $repos
-        }' \
+        })' \
         --arg name "$name" \
         --arg root "$root" \
         --arg bmode "$branch_mode" \
         --arg dbranch "$default_branch" \
         --arg conv "$convention_dir" \
         --argjson repos "$repos_json"
+}
+
+# Absolute path of a repo; .repos[r].path is relative to root and defaults to the repo name.
+repo_abs_path() {
+    local project="$1" repo="$2"
+    jq -r --arg p "$project" --arg r "$repo" \
+        '(.projects[$p].root // "") + "/" + (.projects[$p].repos[$r].path // $r)' "$MARS_CONFIG_FILE"
+}
+
+# convention_dir may be absolute (outside root) or relative to root.
+resolve_convention_path() {
+    local root="$1" conv="$2"
+    case "$conv" in
+        "") echo "" ;;
+        /*) echo "$conv" ;;
+        *) echo "$root/$conv" ;;
+    esac
+}
+
+# Domain mapping file ("<domain>\t<repo>" lines); only used when .domain_source is configured.
+project_domain_source_path() {
+    local project="$1" root="$2" src=""
+    [ -f "$MARS_CONFIG_FILE" ] && src=$(jq -r --arg p "$project" '.projects[$p].domain_source // empty' "$MARS_CONFIG_FILE" 2>/dev/null)
+    [ -n "$src" ] || return 0
+    resolve_convention_path "$root" "$src"
+}
+
+MARS_PROJECT_SETTABLE_KEYS="ignore stack_conventions url_rules sync domain_source"
+
+# mars config set <key> <json>: project-level keys only, value must be valid JSON.
+config_set_project_key() {
+    local project="$1" key="$2" value="$3"
+    case " $MARS_PROJECT_SETTABLE_KEYS " in
+        *" $key "*) ;;
+        *) return 2 ;;
+    esac
+    printf '%s' "$value" | jq -e . >/dev/null 2>&1 || return 3
+    if [ "$value" = "null" ]; then
+        config_jq_update 'del(.projects[$p][$k])' --arg p "$project" --arg k "$key"
+    else
+        config_jq_update '.projects[$p][$k] = $v' --arg p "$project" --arg k "$key" --argjson v "$value"
+    fi
 }
 
 config_remove_project() {
@@ -185,9 +228,8 @@ config_set_repo_branch() {
         return 2
     fi
     if [ "$target" = "auto" ]; then
-        local root detected
-        root=$(jq -r --arg p "$project" '.projects[$p].root' "$MARS_CONFIG_FILE")
-        detected=$(detect_repo_default_branch "$root/$repo")
+        local detected
+        detected=$(detect_repo_default_branch "$(repo_abs_path "$project" "$repo")")
         config_jq_update \
             'del(.projects[$p].repos[$r].branch_override) | .projects[$p].repos[$r].branch = $b' \
             --arg p "$project" \
@@ -258,9 +300,9 @@ resolve_target_branch() {
         return 0
     fi
 
-    root_dir=$(jq -r --arg p "$project" '.projects[$p].root // empty' "$MARS_CONFIG_FILE")
-    if [ -n "$root_dir" ] && [ -d "$root_dir/$repo" ]; then
-        detect_repo_default_branch "$root_dir/$repo"
+    root_dir=$(repo_abs_path "$project" "$repo")
+    if [ -d "$root_dir" ]; then
+        detect_repo_default_branch "$root_dir"
         return 0
     fi
 

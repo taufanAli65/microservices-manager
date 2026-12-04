@@ -207,18 +207,6 @@ agent_status_all() {
 }
 
 # Auto-detect installed agent directories when no explicit flags are passed
-_detect_installed_agents() {
-    local targets=()
-    [ -d "$HOME/.gemini" ] && targets+=("antigravity" "gemini")
-    [ -d "$HOME/.claude" ] && targets+=("claude")
-    [ -d "$HOME/.cursor" ] && targets+=("cursor")
-    [ -d "$HOME/.codex" ] && targets+=("codex")
-    if [ "${#targets[@]}" -eq 0 ]; then
-        targets+=("antigravity")
-    fi
-    printf '%s\n' "${targets[@]}"
-}
-
 agent_run_install() {
     local targets=()
     local all_flag=0
@@ -238,10 +226,8 @@ agent_run_install() {
     if [ "$all_flag" -eq 1 ]; then
         targets=("antigravity" "claude" "cursor" "gemini" "codex")
     elif [ "${#targets[@]}" -eq 0 ]; then
-        local t
-        while IFS= read -r t; do
-            [ -n "$t" ] && targets+=("$t")
-        done < <(_detect_installed_agents)
+        # Other agents write into global rule files (e.g. ~/.claude/CLAUDE.md), so they need an explicit flag.
+        targets=("antigravity")
     fi
 
     local target
