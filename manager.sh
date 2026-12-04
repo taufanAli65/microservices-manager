@@ -54,6 +54,8 @@ source "$MARS_ROOT/lib/commands/delete.sh"
 source "$MARS_ROOT/lib/commands/batch.sh"
 # shellcheck source=lib/commands/config_cmd.sh
 source "$MARS_ROOT/lib/commands/config_cmd.sh"
+# shellcheck source=lib/commands/review.sh
+source "$MARS_ROOT/lib/commands/review.sh"
 # shellcheck source=lib/commands/help.sh
 source "$MARS_ROOT/lib/commands/help.sh"
 
@@ -167,6 +169,10 @@ main() {
 
         config)
             run_config_cmd "$@"
+            ;;
+
+        review)
+            run_review_cmd "$@"
             ;;
 
         graph)
