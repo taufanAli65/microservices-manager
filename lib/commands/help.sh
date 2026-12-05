@@ -18,6 +18,7 @@ show_help() {
     echo -e "$TXT_CMD_ALL"
     echo -e "$TXT_CMD_SWITCH"
     echo -e "$TXT_CMD_CONFIG"
+    echo -e "$TXT_CMD_REVIEW"
     echo -e "$TXT_CMD_GRAPH"
     echo -e "$TXT_CMD_AGENT"
     echo "$TXT_CMD_LANG"

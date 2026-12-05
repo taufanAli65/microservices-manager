@@ -20,6 +20,8 @@ run_agent_help() {
     echo "  detect [--dir <path>]               Exit 0 & print project/repo if directory is managed by MARS"
     echo "  context [--dir <path>] [--format prompt|json]"
     echo "                                      Emit MARS project + convention folder + cross-service graph context"
+    echo "  setup-github-mcp [--mode remote|stdio] [--token <pat>] [--config <path>] [--dry-run]"
+    echo "                                      Safely merge GitHub MCP config into ~/.gemini/config/mcp_config.json"
 }
 
 run_agent_cmd() {
@@ -35,6 +37,9 @@ run_agent_cmd() {
             ;;
         status)
             agent_status_all
+            ;;
+        setup-github-mcp)
+            agent_setup_github_mcp "$@"
             ;;
         detect)
             local target_dir="$(pwd)"
